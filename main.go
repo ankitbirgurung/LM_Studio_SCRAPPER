@@ -1631,31 +1631,113 @@ func contentSnippet(page string, max int) string {
 	return cutString(s, max)
 }
 
+// visibleNodeText collects only human-visible text, skipping scripts/styles.
+func visibleNodeText(n *html.Node) string {
+	if n == nil {
+		return ""
+	}
+	if n.Type == html.TextNode {
+		return n.Data
+	}
+	if n.Type == html.ElementNode && mdSkipTags[strings.ToLower(n.Data)] {
+		return ""
+	}
+	var sb strings.Builder
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		sb.WriteString(visibleNodeText(c))
+	}
+	return sb.String()
+}
+
+type candidateStats struct {
+	chars      int
+	paragraphs int
+	paraRatio  float64
+	linkRatio  float64
+}
+
+func contentStats(n *html.Node) candidateStats {
+	text := strings.TrimSpace(visibleNodeText(n))
+	chars := utf8.RuneCountInString(text)
+	paras, paraChars := 0, 0
+	for _, p := range queryAllSafe(n, "//p") {
+		t := strings.TrimSpace(visibleNodeText(p))
+		l := utf8.RuneCountInString(t)
+		if l >= 80 {
+			paras++
+			paraChars += l
+		}
+	}
+	linkText := 0
+	for _, a := range queryAllSafe(n, "//a[@href]") {
+		linkText += utf8.RuneCountInString(strings.TrimSpace(visibleText(a)))
+	}
+	paraRatio, linkRatio := 0.0, 0.0
+	if chars > 0 {
+		paraRatio = float64(paraChars) / float64(chars)
+		if paraRatio > 1 {
+			paraRatio = 1
+		}
+		linkRatio = float64(linkText) / float64(chars)
+		if linkRatio > 1 {
+			linkRatio = 1
+		}
+	}
+	return candidateStats{chars: chars, paragraphs: paras, paraRatio: paraRatio, linkRatio: linkRatio}
+}
+
+func contentScore(s candidateStats) int {
+	score := s.paragraphs*300 + int(s.paraRatio*500)
+	if s.chars > 0 {
+		score += min(s.chars, 3000) / 20
+	}
+	score -= int(s.linkRatio * 1500) // link-heavy wrappers are navigation, not article prose
+	return score
+}
+
+// bestContentNode finds the strongest article-body candidate using only generic
+// DOM signals. The MCP uses it to reject a model container that is clearly a
+// teaser/navigation block instead of returning silently clipped content.
+func bestContentNode(doc *html.Node) (*html.Node, candidateStats) {
+	nodes := queryAllSafe(doc, "//article|//main|//section|//div[@id]|//div[@class]|//*[@itemprop]")
+	var best *html.Node
+	var bestStats candidateStats
+	bestScore := -1 << 30
+	for _, n := range nodes {
+		st := contentStats(n)
+		score := contentScore(st)
+		if score > bestScore {
+			bestScore, best, bestStats = score, n, st
+		}
+	}
+	return best, bestStats
+}
+
 // contentCandidates derives a small list of likely main-content containers from
-// semantic HTML. These are evidence for the model, not hardcoded site rules.
+// generic DOM evidence: visible prose, real paragraphs, and link density.
 func contentCandidates(doc *html.Node, limit int) []string {
 	nodes, _ := htmlquery.QueryAll(doc, "//article|//main|//section|//div[@id]|//div[@class]|//*[@itemprop]")
 	type cand struct {
 		xp    string
-		chars int
+		stats candidateStats
 	}
 	var list []cand
 	seen := map[string]bool{}
-	add := func(xp string, chars int) {
+	add := func(xp string, stats candidateStats) {
 		if xp == "" || seen[xp] {
 			return
 		}
 		seen[xp] = true
-		list = append(list, cand{xp: xp, chars: chars})
+		list = append(list, cand{xp: xp, stats: stats})
 	}
 	for _, n := range nodes {
 		tag := strings.ToLower(n.Data)
-		chars := utf8.RuneCountInString(strings.TrimSpace(nodeText(n)))
+		stats := contentStats(n)
 		if id := strings.TrimSpace(nodeAttr(n, "id")); id != "" {
-			add(fmt.Sprintf("//*[@id='%s']", id), chars)
+			add(fmt.Sprintf("//*[@id='%s']", id), stats)
 		}
 		if tag == "article" || tag == "main" || tag == "section" || nodeAttr(n, "itemprop") != "" {
-			add("//"+tag, chars)
+			add("//"+tag, stats)
 		}
 		// Use the most descriptive class token for this element rather than
 		// emitting every utility token from CSS frameworks.
@@ -1666,16 +1748,23 @@ func contentCandidates(doc *html.Node, limit int) []string {
 			}
 		}
 		if best != "" {
-			add(fmt.Sprintf("//*[contains(concat(' ',normalize-space(@class),' '),' %s ')]", best), chars)
+			add(fmt.Sprintf("//*[contains(@class,'%s')]", strings.ReplaceAll(best, "'", "")), stats)
 		}
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].chars > list[j].chars })
+	sort.Slice(list, func(i, j int) bool {
+		si, sj := contentScore(list[i].stats), contentScore(list[j].stats)
+		if si != sj {
+			return si > sj
+		}
+		return list[i].stats.chars > list[j].stats.chars
+	})
 	var out []string
 	for i, c := range list {
 		if i >= limit {
 			break
 		}
-		out = append(out, fmt.Sprintf("%s (%d text chars)", c.xp, c.chars))
+		out = append(out, fmt.Sprintf("%s (%d visible chars, %d paragraphs, prose %.0f%%, link density %.0f%%)",
+			c.xp, c.stats.chars, c.stats.paragraphs, c.stats.paraRatio*100, c.stats.linkRatio*100))
 	}
 	return out
 }
@@ -1743,8 +1832,12 @@ func designContentKey(pageURL, snippet string, candidates []string, childEvidenc
 		"Choose from CANDIDATE CONTAINERS when possible (do not invent //article if it is not listed). exclude is an array and may be empty. " +
 		"Exclude navigation, related stories, comments, ads and sidebars. " +
 		"Prefer the narrowest container that contains the whole article body, not a layout/grid wrapper; a smaller candidate that excludes related stories is better than a larger column. " +
-		"Exclude patterns must select descendants INSIDE the included container, never the container itself or its ancestors. " +
-		"Use CHILD EVIDENCE: do not exclude a child that contains article prose (high text chars); exclude only small/clearly non-content children.\n" +
+		"Prefer high prose % and low link density; avoid wrappers that mix many links/nav/footer with the article. " +
+		"Exclude patterns must select descendants INSIDE an included container, never a container itself or its ancestors. " +
+		"Use CHILD EVIDENCE: do not exclude a child that contains article prose (high text chars); exclude only small/clearly non-content children. " +
+		"Return candidate XPaths exactly as written, with balanced brackets and parentheses. " +
+		"Never invent positional XPaths such as //article[1]: that means an article that is the FIRST CHILD of its parent, often a teaser card, not the first article on the page. " +
+		"Copy a listed candidate verbatim; never replace it with a shorter variant.\n" +
 		"CANDIDATE CONTAINERS (pick include from these when possible):\n" + strings.Join(candidates, "\n") + "\n" +
 		childEvidence + "\nHTML:\n" + snippet + "\nAnswer:"
 
@@ -1802,7 +1895,7 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 
 	// One structured design answer. If it is unusable, report failure rather
 	// than asking the model again or trying other tools.
-	candidates := contentCandidates(doc, 16)
+	candidates := contentCandidates(doc, 18)
 	childEvidence := contentChildEvidence(doc, candidates, 4, 8)
 	d, derr := designContentKey(finalURL, snippet, candidates, childEvidence)
 	if derr != nil {
@@ -1831,15 +1924,30 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 	if len(allNodes) == 0 {
 		return "", fmt.Errorf("model include XPaths matched no elements; the page layout is not supported")
 	}
+	// Render the most substantial included container. Extra includes from the
+	// model are not blindly unioned: a wide layout wrapper or category widget
+	// would dilute the article. The article heading is added generically below.
 	root := allNodes[0]
 	bestLen := -1
 	for _, n := range allNodes {
-		if l := len(strings.TrimSpace(htmlquery.InnerText(n))); l > bestLen {
+		if l := utf8.RuneCountInString(strings.TrimSpace(visibleNodeText(n))); l > bestLen {
 			bestLen, root = l, n
 		}
 	}
-	rootText := strings.TrimSpace(nodeText(root))
-	rootLen := utf8.RuneCountInString(rootText)
+	// MCP quality gate: if a structurally better prose container exists, prefer
+	// it over a model-picked teaser/header block. This is local validation of
+	// the design - no model retry, no site-specific selector list.
+	if best, bs := bestContentNode(doc); best != nil && bs.paragraphs >= 2 {
+		if contentScore(bs) > contentScore(contentStats(root))+400 {
+			logf("content design rejected low-prose container; using best generic candidate")
+			root = best
+		}
+	}
+	roots := sortRootsByDocumentOrder(doc, includeArticleHeading(doc, []*html.Node{root}))
+	totalLen := 0
+	for _, r := range roots {
+		totalLen += utf8.RuneCountInString(strings.TrimSpace(nodeText(r)))
+	}
 	skippedText := 0
 	skip := map[*html.Node]bool{}
 	var excludeExprs []string
@@ -1857,10 +1965,17 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 		if xs, xerr := htmlquery.QueryAll(doc, xp); xerr == nil {
 			used := false
 			for _, x := range xs {
-				if x == root || isAncestorOf(x, root) {
-					continue // exclude must be inside the include, never the container
+				if !isInsideAnyRoot(x, roots) {
+					continue // exclude must be a strict descendant of an include
 				}
-				if isAncestorOf(root, x) {
+				counted := false // avoid counting nested exclusions twice
+				for p := x.Parent; p != nil; p = p.Parent {
+					if skip[p] {
+						counted = true
+						break
+					}
+				}
+				if !counted {
 					skippedText += utf8.RuneCountInString(strings.TrimSpace(nodeText(x)))
 				}
 				skip[x] = true
@@ -1871,11 +1986,11 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 			}
 		}
 	}
-	if rootLen > 0 && skippedText*5 > rootLen {
-		return "", fmt.Errorf("exclude patterns %v would remove %d of %d text chars from the included container; treating this as a failed design instead of returning clipped content",
-			excludeExprs, skippedText, rootLen)
+	if totalLen > 0 && skippedText*5 > totalLen {
+		return "", fmt.Errorf("exclude patterns %v would remove %d of %d text chars from the included containers; treating this as a failed design instead of returning clipped content",
+			excludeExprs, skippedText, totalLen)
 	}
-	md := normalizeMarkdown(renderMarkdown(root, skip, base))
+	md := normalizeMarkdown(renderMarkdownRoots(roots, skip, base))
 	mdLen := utf8.RuneCountInString(strings.TrimSpace(md))
 	if mdLen < 120 {
 		return "", fmt.Errorf("include XPaths %v produced almost no readable text; the page cannot be converted cleanly", includeExprs)
@@ -1941,6 +2056,116 @@ func rawNodeText(n *html.Node) string {
 	return sb.String()
 }
 
+// nearRoot reports whether cand shares a nearby ancestor with any chosen root,
+// i.e. the heading sits in the same article region rather than a sidebar.
+func nearRoot(cand *html.Node, roots []*html.Node) bool {
+	near := map[*html.Node]bool{}
+	for _, r := range roots {
+		d := 0
+		for p := r.Parent; p != nil && d < 12; p, d = p.Parent, d+1 {
+			near[p] = true
+		}
+	}
+	for p := cand; p != nil; p = p.Parent {
+		if near[p] {
+			return true
+		}
+	}
+	return false
+}
+
+// includeArticleHeading generically adds a small heading container when the
+// model's chosen roots do not already contain the article's own h1/h2. It uses
+// only DOM structure (heading text, container size/link density, proximity to
+// the body root) - no site names or selectors.
+func includeArticleHeading(doc *html.Node, roots []*html.Node) []*html.Node {
+	if len(roots) == 0 {
+		return roots
+	}
+	rootText := strings.ToLower(visibleNodeText(roots[0]))
+	for _, r := range roots[1:] {
+		rootText += " " + strings.ToLower(visibleNodeText(r))
+	}
+	heads := queryAllSafe(doc, "//h1")
+	if len(heads) == 0 {
+		heads = queryAllSafe(doc, "//h2")
+	}
+	for _, h := range heads {
+		txt := strings.TrimSpace(visibleNodeText(h))
+		l := utf8.RuneCountInString(txt)
+		if l < 8 || l > 300 {
+			continue
+		}
+		norm := strings.ToLower(reSpace.ReplaceAllString(txt, " "))
+		if strings.Contains(rootText, norm) {
+			continue // heading already covered by an include
+		}
+		var cand *html.Node
+		for p := h.Parent; p != nil; p = p.Parent {
+			tag := strings.ToLower(p.Data)
+			if tag == "nav" || tag == "aside" || tag == "footer" {
+				break
+			}
+			st := contentStats(p)
+			if st.chars > 2500 || st.paragraphs > 1 || st.linkRatio > 0.25 {
+				continue
+			}
+			if st.chars == 0 || float64(l)/float64(st.chars) < 0.5 {
+				continue // container must be mostly the heading, not a site header
+			}
+			cand = p
+			break
+		}
+		if cand == nil || isInsideAnyRoot(cand, roots) || !nearRoot(cand, roots) {
+			continue
+		}
+		return append(roots, cand)
+	}
+	return roots
+}
+
+// isInsideAnyRoot reports whether n is a strict descendant of one of roots.
+func isInsideAnyRoot(n *html.Node, roots []*html.Node) bool {
+	if n == nil {
+		return false
+	}
+	for _, r := range roots {
+		if r != n && isAncestorOf(r, n) {
+			return true
+		}
+	}
+	return false
+}
+
+// sortRootsByDocumentOrder puts the heading container before the body even
+// when it was discovered after the body container.
+func sortRootsByDocumentOrder(doc *html.Node, roots []*html.Node) []*html.Node {
+	idx := map[*html.Node]int{}
+	i := 0
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		idx[n] = i
+		i++
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+	sorted := append([]*html.Node(nil), roots...)
+	sort.SliceStable(sorted, func(a, b int) bool { return idx[sorted[a]] < idx[sorted[b]] })
+	return sorted
+}
+
+// renderMarkdownRoots renders each included node once, in order, so a separate
+// headline container and body container are both kept.
+func renderMarkdownRoots(roots []*html.Node, skip map[*html.Node]bool, base string) string {
+	parts := make([]string, 0, len(roots))
+	for _, r := range roots {
+		parts = append(parts, renderMarkdown(r, skip, base))
+	}
+	return strings.Join(parts, "\n\n")
+}
+
 func renderMarkdown(root *html.Node, skip map[*html.Node]bool, base string) string {
 	return renderNode(root, skip, base, 0)
 }
@@ -1976,8 +2201,9 @@ func renderNode(n *html.Node, skip map[*html.Node]bool, base string, depth int) 
 	}
 	if tag == "img" {
 		src := absolute(base, htmlAttr(n, "src"))
-		if src == "" || strings.HasPrefix(strings.ToLower(src), "javascript:") {
-			return ""
+		if src == "" || strings.HasPrefix(strings.ToLower(src), "javascript:") ||
+			strings.HasPrefix(strings.ToLower(src), "data:") {
+			return "" // data URIs are usually tracking pixels/placeholders
 		}
 		return "![" + collapseText(htmlAttr(n, "alt")) + "](" + src + ")"
 	}

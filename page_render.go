@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	htmlstd "html"
 	"net/http"
 	"strings"
 	"time"
@@ -178,6 +179,71 @@ func renderReady(d *DOMRuntime, waitFor string, baseline int) bool {
 	return strings.Contains(nodeText(d.doc), w)
 }
 
+// jsonArticlePage uses a CMS-declared JSON representation of the article when
+// the static HTML has no prose body. The link is discovered from the page itself
+// (<link rel="alternate" type="application/json">), so this is a generic CMS
+// convention, not a site-specific selector or hardcoded endpoint.
+func jsonArticlePage(doc *html.Node, session *BrowserSession, referer string) (string, bool) {
+	for _, l := range queryAllSafe(doc, "//link") {
+		typ := strings.ToLower(strings.TrimSpace(nodeAttr(l, "type")))
+		rel := strings.ToLower(strings.TrimSpace(nodeAttr(l, "rel")))
+		href := strings.TrimSpace(nodeAttr(l, "href"))
+		if !strings.Contains(typ, "json") || !strings.Contains(rel, "alternate") || href == "" {
+			continue
+		}
+		data, status, _, err := session.get(session.resolve(href), referer)
+		if err != nil || status != http.StatusOK {
+			continue
+		}
+		var obj struct {
+			Title struct {
+				Rendered string `json:"rendered"`
+			} `json:"title"`
+			Content struct {
+				Rendered string `json:"rendered"`
+			} `json:"content"`
+		}
+		if json.Unmarshal(data, &obj) != nil {
+			continue
+		}
+		content := strings.TrimSpace(obj.Content.Rendered)
+		cdoc, perr := htmlquery.Parse(strings.NewReader(content))
+		if perr != nil || cdoc == nil || len([]rune(strings.TrimSpace(visibleNodeText(cdoc)))) < 400 {
+			continue
+		}
+		title := ""
+		if tdoc, terr := htmlquery.Parse(strings.NewReader(obj.Title.Rendered)); terr == nil {
+			title = strings.TrimSpace(visibleNodeText(tdoc))
+		}
+		page := "<!DOCTYPE html><html><body><article><h1>" + htmlstd.EscapeString(title) +
+			"</h1>" + content + "</article></body></html>"
+		logf("recovered article body from page-declared JSON representation (%d chars)", len([]rune(content)))
+		return page, true
+	}
+	return "", false
+}
+
+// needsJSForMissingProse detects article pages whose static HTML has a real
+// headline but no substantial prose container - the body is injected at runtime.
+// It uses only generic DOM signals, never site names or selectors.
+func needsJSForMissingProse(doc *html.Node) bool {
+	if len(queryAllSafe(doc, "//script")) == 0 {
+		return false
+	}
+	hasHeading := false
+	for _, h := range queryAllSafe(doc, "//h1") {
+		if len([]rune(strings.TrimSpace(visibleNodeText(h)))) >= 8 {
+			hasHeading = true
+			break
+		}
+	}
+	if !hasHeading {
+		return false
+	}
+	best, st := bestContentNode(doc)
+	return best == nil || st.chars < 400
+}
+
 // RenderPage performs the smart fetch: static probe -> optional AI decision ->
 // optional Goja rendering. Static pages are returned byte-for-byte unchanged.
 func RenderPage(rawURL string, opts PageRenderOptions) (body string, finalURL string, probe SiteProbe, err error) {
@@ -201,6 +267,12 @@ func RenderPage(rawURL string, opts PageRenderOptions) (body string, finalURL st
 	}
 	probe = probeSite(doc, data)
 
+	missingProse := opts.Mode != "false" && needsJSForMissingProse(doc)
+	if missingProse {
+		if page, ok := jsonArticlePage(doc, session, finalURL); ok {
+			return page, finalURL, probe, nil
+		}
+	}
 	useJS := false
 	switch opts.Mode {
 	case "true":
@@ -208,7 +280,9 @@ func RenderPage(rawURL string, opts PageRenderOptions) (body string, finalURL st
 	case "false":
 		useJS = false
 	default:
-		if probe.Candidates >= 5 && !probe.ShellLike {
+		if missingProse {
+			useJS = true
+		} else if probe.Candidates >= 5 && !probe.ShellLike {
 			useJS = false
 		} else {
 			useJS, _ = decideNeedsJS(probe, contentSnippet(string(data), 2500))
