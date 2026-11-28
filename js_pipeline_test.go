@@ -76,6 +76,17 @@ func TestExtractXPaths(t *testing.T) {
 	}
 }
 
+func TestExtractContentDesignArrays(t *testing.T) {
+	in := `{"include":["//*[@id='content']","//article"],"exclude":["//nav","//aside"]}`
+	d, ok := extractContentDesign(in)
+	if !ok || len(d.Includes) != 2 || len(d.Excludes) != 2 {
+		t.Fatalf("content arrays parse failed: %#v ok=%v", d, ok)
+	}
+	if d.Includes[0] != "//*[@id='content']" || d.Excludes[1] != "//aside" {
+		t.Fatalf("unexpected content arrays: %#v", d)
+	}
+}
+
 func TestRenderPageStaticUnchanged(t *testing.T) {
 	s := testServer()
 	defer s.Close()

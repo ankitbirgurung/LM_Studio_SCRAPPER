@@ -535,6 +535,7 @@ var (
 	reXPathKey    = regexp.MustCompile(`"xpath"\s*:\s*"([^"]+)"`)
 	reXPathsKey   = regexp.MustCompile(`"xpaths"\s*:\s*\[([^\]]*)\]`)
 	reArticleLink = regexp.MustCompile(`(?is)<a\s[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>`)
+	reNonWord     = regexp.MustCompile(`[^\pL\pN]+`)
 )
 
 // jsonSchemaFormat asks LM Studio for strict structured output. This is a
@@ -567,8 +568,16 @@ var articlePatternSchema = map[string]any{
 var contentPatternSchema = map[string]any{
 	"type": "object",
 	"properties": map[string]any{
-		"include": map[string]any{"type": "string", "minLength": 1, "pattern": "^//", "description": "Required non-empty relative XPath selecting the single main content container."},
-		"exclude": map[string]any{"type": "string", "description": "Relative XPath for non-content sections inside it, or an empty string."},
+		"include": map[string]any{
+			"type":        "array",
+			"items":       map[string]any{"type": "string"},
+			"description": "Relative XPath patterns selecting the main content container; patterns are unioned by the tool.",
+		},
+		"exclude": map[string]any{
+			"type":        "array",
+			"items":       map[string]any{"type": "string"},
+			"description": "Relative XPath patterns for non-content sections; patterns are unioned by the tool. Empty array allowed.",
+		},
 	},
 	"required":             []string{"include", "exclude"},
 	"additionalProperties": false,
@@ -929,6 +938,10 @@ func extractXPaths(content string) []string {
 	return nil
 }
 
+func normalizeForMatch(s string) string {
+	return strings.TrimSpace(strings.ToLower(reNonWord.ReplaceAllString(s, " ")))
+}
+
 func cleanXPathList(in []string) []string {
 	seen := map[string]bool{}
 	var out []string
@@ -1251,10 +1264,10 @@ func scrapeSite(rawURL string, contains string, max int, args map[string]any) (s
 	totalArticles := len(hits)
 	contains = strings.TrimSpace(contains)
 	if contains != "" {
-		needle := strings.ToLower(contains)
+		needle := normalizeForMatch(contains)
 		filtered := make([]hit, 0, len(hits))
 		for _, h := range hits {
-			if strings.Contains(strings.ToLower(h.title), needle) || strings.Contains(strings.ToLower(h.url), needle) {
+			if strings.Contains(normalizeForMatch(h.title), needle) || strings.Contains(normalizeForMatch(h.url), needle) {
 				filtered = append(filtered, h)
 			}
 		}
@@ -1572,29 +1585,29 @@ func clearCaches() {
 // ---------- HTML page -> Markdown ----------
 
 type contentDesign struct {
-	Include string
-	Exclude string
+	Includes []string
+	Excludes []string
 }
 
-// extractContentDesign parses {"include":"...","exclude":"..."} from a model reply.
-func extractContentDesign(content string) (string, string, bool) {
-	var strict struct {
+// extractContentDesign parses the structured include/exclude arrays. Legacy
+// string replies are accepted only as single-element lists.
+func extractContentDesign(content string) (contentDesign, bool) {
+	trimmed := strings.TrimSpace(content)
+	var arr struct {
+		Include []string `json:"include"`
+		Exclude []string `json:"exclude"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &arr); err == nil && len(arr.Include) > 0 {
+		return contentDesign{Includes: arr.Include, Excludes: arr.Exclude}, true
+	}
+	var legacy struct {
 		Include string `json:"include"`
 		Exclude string `json:"exclude"`
 	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(content)), &strict); err == nil && strings.TrimSpace(strict.Include) != "" {
-		return strings.TrimSpace(strict.Include), strings.TrimSpace(strict.Exclude), true
+	if err := json.Unmarshal([]byte(trimmed), &legacy); err == nil && strings.TrimSpace(legacy.Include) != "" {
+		return contentDesign{Includes: []string{legacy.Include}, Excludes: []string{legacy.Exclude}}, true
 	}
-	for _, m := range reJSONObj.FindAllString(content, -1) {
-		var o struct {
-			Include string `json:"include"`
-			Exclude string `json:"exclude"`
-		}
-		if json.Unmarshal([]byte(m), &o) == nil && strings.TrimSpace(o.Include) != "" {
-			return strings.TrimSpace(o.Include), strings.TrimSpace(o.Exclude), true
-		}
-	}
-	return "", "", false
+	return contentDesign{}, false
 }
 
 // contentSnippet centers the prompt window on semantic content containers
@@ -1621,25 +1634,40 @@ func contentSnippet(page string, max int) string {
 // contentCandidates derives a small list of likely main-content containers from
 // semantic HTML. These are evidence for the model, not hardcoded site rules.
 func contentCandidates(doc *html.Node, limit int) []string {
-	nodes, _ := htmlquery.QueryAll(doc, "//article|//main|//section|//div[@id]|//*[@itemprop]")
+	nodes, _ := htmlquery.QueryAll(doc, "//article|//main|//section|//div[@id]|//div[@class]|//*[@itemprop]")
 	type cand struct {
 		xp    string
 		chars int
 	}
 	var list []cand
+	seen := map[string]bool{}
+	add := func(xp string, chars int) {
+		if xp == "" || seen[xp] {
+			return
+		}
+		seen[xp] = true
+		list = append(list, cand{xp: xp, chars: chars})
+	}
 	for _, n := range nodes {
 		tag := strings.ToLower(n.Data)
-		id := strings.TrimSpace(nodeAttr(n, "id"))
-		xp := ""
-		if id != "" {
-			xp = fmt.Sprintf("//*[@id='%s']", id)
-		} else if tag == "article" || tag == "main" || tag == "section" || nodeAttr(n, "itemprop") != "" {
-			xp = "//" + tag
+		chars := utf8.RuneCountInString(strings.TrimSpace(nodeText(n)))
+		if id := strings.TrimSpace(nodeAttr(n, "id")); id != "" {
+			add(fmt.Sprintf("//*[@id='%s']", id), chars)
 		}
-		if xp == "" {
-			continue
+		if tag == "article" || tag == "main" || tag == "section" || nodeAttr(n, "itemprop") != "" {
+			add("//"+tag, chars)
 		}
-		list = append(list, cand{xp: xp, chars: utf8.RuneCountInString(strings.TrimSpace(nodeText(n)))})
+		// Use the most descriptive class token for this element rather than
+		// emitting every utility token from CSS frameworks.
+		best := ""
+		for _, cls := range strings.Fields(nodeAttr(n, "class")) {
+			if len(cls) > len(best) {
+				best = cls
+			}
+		}
+		if best != "" {
+			add(fmt.Sprintf("//*[contains(concat(' ',normalize-space(@class),' '),' %s ')]", best), chars)
+		}
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].chars > list[j].chars })
 	var out []string
@@ -1660,9 +1688,12 @@ func designContentKey(pageURL, snippet string, candidates []string) (contentDesi
 
 	prompt := "OUTPUT ONLY JSON. NO EXPLANATION.\n" +
 		"Design XPath include/exclude for the MAIN CONTENT of this webpage as Markdown. " +
-		"Reply exactly: {\"include\":\"//XPath\",\"exclude\":\"//XPath\"}. " +
-		"include MUST be non-empty, start with //, and be chosen from CANDIDATE CONTAINERS when possible (do not invent //article if it is not listed). exclude may be \"\". " +
-		"Exclude navigation, related stories, comments, ads and sidebars.\n" +
+		"Reply exactly: {\"include\":[\"//XPath\"],\"exclude\":[]}. " +
+		"include MUST be a non-empty ARRAY of relative XPaths starting with //; use multiple array elements instead of joining with |. " +
+		"Choose from CANDIDATE CONTAINERS when possible (do not invent //article if it is not listed). exclude is an array and may be empty. " +
+		"Exclude navigation, related stories, comments, ads and sidebars. " +
+		"Prefer the narrowest container that contains the whole article body, not a layout/grid wrapper; a smaller candidate that excludes related stories is better than a larger column. " +
+		"Exclude patterns must select descendants INSIDE the included container, never the container itself or its ancestors.\n" +
 		"CANDIDATE CONTAINERS (pick include from these when possible):\n" + strings.Join(candidates, "\n") + "\n" +
 		"HTML:\n" + snippet + "\nAnswer:"
 
@@ -1676,22 +1707,22 @@ func designContentKey(pageURL, snippet string, candidates []string) (contentDesi
 	client := &http.Client{Timeout: 45 * time.Second}
 	start := time.Now()
 	content, finish, err := streamUntil(client, lmCompletions, body, func(s string) bool {
-		_, _, ok := extractContentDesign(s)
+		_, ok := extractContentDesign(s)
 		return ok
 	})
 	if err != nil {
 		return contentDesign{}, fmt.Errorf("content design failed: %w", err)
 	}
-	incRaw, excRaw, ok := extractContentDesign(content)
+	d, ok := extractContentDesign(content)
 	if !ok {
 		return contentDesign{}, fmt.Errorf("model returned no include/exclude JSON (finish=%s): %s", finish, truncate(content, 200))
 	}
-	inc, exc := strings.TrimSpace(incRaw), strings.TrimSpace(excRaw)
-	if inc == "" || !strings.HasPrefix(inc, "//") {
+	if len(d.Includes) == 0 || strings.TrimSpace(d.Includes[0]) == "" ||
+		!strings.HasPrefix(strings.TrimSpace(d.Includes[0]), "//") {
 		return contentDesign{}, fmt.Errorf("model returned an unusable include XPath (finish=%s): %s", finish, truncate(content, 200))
 	}
-	logf("content design: model=%s in %s, include=%s exclude=%s", model, time.Since(start).Round(time.Millisecond), inc, exc)
-	return contentDesign{Include: inc, Exclude: exc}, nil
+	logf("content design: model=%s in %s, include=%v exclude=%v", model, time.Since(start).Round(time.Millisecond), d.Includes, d.Excludes)
+	return d, nil
 }
 
 // pageToMarkdown fetches a page, asks the loaded model for a content container
@@ -1720,54 +1751,72 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 
 	// One structured design answer. If it is unusable, report failure rather
 	// than asking the model again or trying other tools.
-	d, derr := designContentKey(finalURL, snippet, contentCandidates(doc, 5))
+	d, derr := designContentKey(finalURL, snippet, contentCandidates(doc, 16))
 	if derr != nil {
 		return "", derr
 	}
-	include := strings.TrimSpace(d.Include)
-	if !strings.HasPrefix(include, "/") {
-		include = strings.TrimSpace(cssToXPath(include))
-	}
-	if include == "" || !strings.HasPrefix(include, "//") ||
-		strings.HasPrefix(include, "//body") || strings.HasPrefix(include, "//html") {
-		return "", fmt.Errorf("model returned an unusable include XPath: %q", d.Include)
-	}
-	exclude := strings.TrimSpace(d.Exclude)
-	if exclude != "" {
-		if !strings.HasPrefix(exclude, "/") {
-			exclude = strings.TrimSpace(cssToXPath(exclude))
+	var allNodes []*html.Node
+	var includeExprs []string
+	for _, raw := range d.Includes {
+		xp := strings.TrimSpace(raw)
+		if !strings.HasPrefix(xp, "/") {
+			xp = strings.TrimSpace(cssToXPath(xp))
 		}
-		if !strings.HasPrefix(exclude, "//") {
-			exclude = ""
+		if xp == "" || strings.HasPrefix(xp, "//body") || strings.HasPrefix(xp, "//html") {
+			continue
 		}
+		ns, qerr := htmlquery.QueryAll(doc, xp)
+		if qerr != nil {
+			return "", fmt.Errorf("include XPath %q is invalid: %w", xp, qerr)
+		}
+		if len(ns) == 0 {
+			continue
+		}
+		allNodes = append(allNodes, ns...)
+		includeExprs = append(includeExprs, xp)
 	}
-	nodes, qerr := htmlquery.QueryAll(doc, include)
-	if qerr != nil {
-		return "", fmt.Errorf("include XPath %q is invalid: %w", include, qerr)
+	if len(allNodes) == 0 {
+		return "", fmt.Errorf("model include XPaths matched no elements; the page layout is not supported")
 	}
-	if len(nodes) == 0 {
-		return "", fmt.Errorf("include XPath %q matched no elements; the page layout is not supported", include)
-	}
-	root := nodes[0]
+	root := allNodes[0]
 	bestLen := -1
-	for _, n := range nodes {
+	for _, n := range allNodes {
 		if l := len(strings.TrimSpace(htmlquery.InnerText(n))); l > bestLen {
 			bestLen, root = l, n
 		}
 	}
 	skip := map[*html.Node]bool{}
-	if exclude != "" {
-		if xs, xerr := htmlquery.QueryAll(doc, exclude); xerr == nil {
+	var excludeExprs []string
+	for _, raw := range d.Excludes {
+		xp := strings.TrimSpace(raw)
+		if xp == "" {
+			continue
+		}
+		if !strings.HasPrefix(xp, "/") {
+			xp = strings.TrimSpace(cssToXPath(xp))
+		}
+		if !strings.HasPrefix(xp, "//") {
+			continue
+		}
+		if xs, xerr := htmlquery.QueryAll(doc, xp); xerr == nil {
+			used := false
 			for _, x := range xs {
+				if x == root || isAncestorOf(x, root) {
+					continue // exclude must be inside the include, never the container
+				}
 				skip[x] = true
+				used = true
+			}
+			if used {
+				excludeExprs = append(excludeExprs, xp)
 			}
 		}
 	}
 	md := normalizeMarkdown(renderMarkdown(root, skip, base))
 	if utf8.RuneCountInString(strings.TrimSpace(md)) < 120 {
-		return "", fmt.Errorf("include XPath %q produced almost no readable text; the page cannot be converted cleanly", include)
+		return "", fmt.Errorf("include XPaths %v produced almost no readable text; the page cannot be converted cleanly", includeExprs)
 	}
-	logf("page_to_markdown: %d chars from %s (include=%s exclude=%s)", utf8.RuneCountInString(md), finalURL, include, exclude)
+	logf("page_to_markdown: %d chars from %s (include=%v exclude=%v)", utf8.RuneCountInString(md), finalURL, includeExprs, excludeExprs)
 	return md, nil
 }
 
@@ -1783,6 +1832,18 @@ var reBlankLines = regexp.MustCompile(`\n{3,}`)
 func isSkippedNode(n *html.Node, skip map[*html.Node]bool) bool {
 	for p := n; p != nil; p = p.Parent {
 		if skip[p] {
+			return true
+		}
+	}
+	return false
+}
+
+func isAncestorOf(a, n *html.Node) bool {
+	if a == nil || n == nil {
+		return false
+	}
+	for p := n.Parent; p != nil; p = p.Parent {
+		if p == a {
 			return true
 		}
 	}
