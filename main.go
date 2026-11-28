@@ -14,7 +14,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -23,9 +25,10 @@ import (
 )
 
 const (
-	lmEndpoint     = "http://127.0.0.1:1234/v1/chat/completions"
-	lmCompletions  = "http://127.0.0.1:1234/v1/completions"
-	userAgent      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+	lmEndpoint        = "http://127.0.0.1:1234/v1/chat/completions"
+	lmCompletions     = "http://127.0.0.1:1234/v1/completions"
+	googleNewsFeedURL = "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en"
+	userAgent         = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 )
 
 // Time budgets. LM Studio's MCP client times tool calls out at ~30s, so a
@@ -84,6 +87,7 @@ func textResult(text string, isError bool) toolResult {
 type rssItem struct {
 	Title       string `xml:"title"`
 	Link        string `xml:"link"`
+	Guid        string `xml:"guid"`
 	Description string `xml:"description"`
 	PubDate     string `xml:"pubDate"`
 }
@@ -95,7 +99,14 @@ type rssFeed struct {
 	} `xml:"channel"`
 }
 
-func googleRSSSearch(query string) (string, error) {
+func rssItemLink(it rssItem) string {
+	if l := strings.TrimSpace(it.Link); l != "" {
+		return l
+	}
+	return strings.TrimSpace(it.Guid)
+}
+
+func googleRSSSearch(query string, max int) (string, error) {
 	query = strings.TrimSpace(query)
 	endpoint := "https://news.google.com/rss/search?q=" + url.QueryEscape(query) +
 		"&hl=en-US&gl=US&ceid=US:en"
@@ -137,17 +148,27 @@ func googleRSSSearch(query string) (string, error) {
 			lastErr = err
 			continue
 		}
+		items := feed.Channel.Items
+		total := len(items)
+		if max > 0 && len(items) > max {
+			items = items[:max]
+		}
 		var sb strings.Builder
 		sb.WriteString(fmt.Sprintf("Query: %s\n", query))
 		sb.WriteString(fmt.Sprintf("Source: Google News RSS (%s)\n", feed.Channel.Title))
-		sb.WriteString(fmt.Sprintf("Total matches: %d\n", len(feed.Channel.Items)))
-		for i, it := range feed.Channel.Items {
+		sb.WriteString(fmt.Sprintf("Total matches: %d\n", total))
+		if len(items) < total {
+			sb.WriteString(fmt.Sprintf("Showing: %d\n", len(items)))
+		}
+		n := 0
+		for _, it := range items {
 			title := strings.TrimSpace(it.Title)
-			link := strings.TrimSpace(it.Link)
+			link := rssItemLink(it)
 			if title == "" || link == "" {
 				continue
 			}
-			sb.WriteString(fmt.Sprintf("\n%d. %s\n   %s\n", i+1, title, link))
+			n++
+			sb.WriteString(fmt.Sprintf("\n%d. %s\n   %s\n", n, title, link))
 		}
 		return sb.String(), nil
 	}
@@ -157,13 +178,435 @@ func googleRSSSearch(query string) (string, error) {
 	return "", fmt.Errorf("RSS search for %q failed after %d attempts: %w", query, maxAttempts, lastErr)
 }
 
+// googleLatestNews fetches Google News' main RSS feed with no search query.
+func googleLatestNews(max int) (string, error) {
+	client := &http.Client{Timeout: 20 * time.Second}
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt*2) * time.Second)
+		}
+		req, err := http.NewRequest("GET", googleNewsFeedURL, nil)
+		if err != nil {
+			lastErr = fmt.Errorf("build request: %w", err)
+			continue
+		}
+		req.Header.Set("User-Agent", userAgent)
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("request failed (network/DNS): %w", err)
+			continue
+		}
+		if resp.StatusCode == 429 || resp.StatusCode >= 500 {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			lastErr = fmt.Errorf("feed returned HTTP %d (rate-limited or server error)", resp.StatusCode)
+			continue
+		}
+		if resp.StatusCode != 200 {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			return "", fmt.Errorf("feed returned HTTP %d", resp.StatusCode)
+		}
+		var feed rssFeed
+		err = decodeXML(resp, &feed)
+		resp.Body.Close()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		items := feed.Channel.Items
+		total := len(items)
+		if max > 0 && len(items) > max {
+			items = items[:max]
+		}
+		var sb strings.Builder
+		sb.WriteString("Latest headlines from Google News (no search query)\n")
+		sb.WriteString(fmt.Sprintf("Source: %s\n", feed.Channel.Title))
+		sb.WriteString(fmt.Sprintf("Total matches: %d\n", total))
+		if len(items) < total {
+			sb.WriteString(fmt.Sprintf("Showing: %d\n", len(items)))
+		}
+		n := 0
+		for _, it := range items {
+			title := strings.TrimSpace(it.Title)
+			link := rssItemLink(it)
+			if title == "" || link == "" {
+				continue
+			}
+			n++
+			sb.WriteString(fmt.Sprintf("\n%d. %s\n   %s\n", n, title, link))
+		}
+		return sb.String(), nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("unknown feed error")
+	}
+	return "", fmt.Errorf("latest news feed failed after %d attempts: %w", maxAttempts, lastErr)
+}
+
+// bingRealLink unwraps Bing's apiclick.aspx redirect to the real article URL.
+func bingRealLink(raw string) string {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	if !strings.Contains(strings.ToLower(u.Host), "bing.com") ||
+		!strings.Contains(strings.ToLower(u.Path), "apiclick") {
+		return raw
+	}
+	actual := u.Query().Get("url")
+	if actual == "" {
+		return raw
+	}
+	if decoded, err := url.QueryUnescape(actual); err == nil {
+		return decoded
+	}
+	return actual
+}
+
+func searchBingNews(query string, max int) (string, error) {
+	query = strings.TrimSpace(query)
+	endpoint := "https://www.bing.com/news/search?q=" + url.QueryEscape(query) +
+		"&format=rss&setlang=en-US&cc=US"
+	client := &http.Client{Timeout: 20 * time.Second}
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt*2) * time.Second)
+		}
+		req, err := http.NewRequest("GET", endpoint, nil)
+		if err != nil {
+			lastErr = fmt.Errorf("build request: %w", err)
+			continue
+		}
+		req.Header.Set("User-Agent", userAgent)
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("request failed (network/DNS): %w", err)
+			continue
+		}
+		if resp.StatusCode == 429 || resp.StatusCode >= 500 {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			lastErr = fmt.Errorf("feed returned HTTP %d (rate-limited or server error)", resp.StatusCode)
+			continue
+		}
+		if resp.StatusCode != 200 {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			return "", fmt.Errorf("feed returned HTTP %d for query %q", resp.StatusCode, query)
+		}
+		var feed rssFeed
+		err = decodeXML(resp, &feed)
+		resp.Body.Close()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		items := feed.Channel.Items
+		total := len(items)
+		if max > 0 && len(items) > max {
+			items = items[:max]
+		}
+		var sb strings.Builder
+		sb.WriteString(fmt.Sprintf("Query: %s\n", query))
+		sb.WriteString("Source: Bing News RSS\n")
+		sb.WriteString(fmt.Sprintf("Total matches: %d\n", total))
+		if len(items) < total {
+			sb.WriteString(fmt.Sprintf("Showing: %d\n", len(items)))
+		}
+		n := 0
+		for _, it := range items {
+			title := strings.TrimSpace(it.Title)
+			link := bingRealLink(rssItemLink(it))
+			if title == "" || link == "" {
+				continue
+			}
+			n++
+			sb.WriteString(fmt.Sprintf("\n%d. %s\n   %s\n", n, title, link))
+		}
+		return sb.String(), nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("unknown feed error")
+	}
+	return "", fmt.Errorf("Bing news search for %q failed after %d attempts: %w", query, maxAttempts, lastErr)
+}
+
+// ---------- multi-feed trend analysis ----------
+
+type feedSource struct {
+	Name string
+	URL  string
+}
+
+// defaultFeeds is a catalog of public RSS/Atom feeds the user supplied.
+var defaultFeeds = []feedSource{
+	{Name: "TechCrunch", URL: "https://techcrunch.com/feed/"},
+	{Name: "BBC Home", URL: "https://feeds.bbci.co.uk/news/rss.xml"},
+	{Name: "Reuters", URL: "https://news.google.com/rss/search?q=when:24h+site:reuters.com&ceid=US:en&hl=en-US&gl=US"},
+	{Name: "xkcd", URL: "https://xkcd.com/rss.xml"},
+	{Name: "The Verge", URL: "https://www.theverge.com/rss/index.xml"},
+	{Name: "Wired", URL: "https://www.wired.com/feed/rss"},
+	{Name: "BBC World", URL: "https://feeds.bbci.co.uk/news/world/rss.xml"},
+	{Name: "Hacker News", URL: "https://news.ycombinator.com/rss"},
+	{Name: "Lifehacker", URL: "https://lifehacker.com/rss"},
+	{Name: "NYT Home", URL: "https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml"},
+}
+
+type feedItem struct {
+	Title string
+	Link  string
+}
+
+type feedResult struct {
+	Name  string
+	Total int
+	Items []feedItem
+	Err   string
+}
+
+// parseFeedBody accepts both RSS (<item>) and Atom (<entry>) feeds.
+func parseFeedBody(body []byte) ([]feedItem, error) {
+	var rssErr error
+	var rss rssFeed
+	if err := xml.Unmarshal(body, &rss); err != nil {
+		rssErr = err
+	} else if len(rss.Channel.Items) > 0 {
+		items := make([]feedItem, 0, len(rss.Channel.Items))
+		for _, it := range rss.Channel.Items {
+			link := rssItemLink(it)
+			if link == "" {
+				link = strings.TrimSpace(it.Guid) // handles feeds with an empty <atom:link> before <link>
+			}
+			items = append(items, feedItem{Title: reSpace.ReplaceAllString(strings.TrimSpace(it.Title), " "), Link: link})
+		}
+		return items, nil
+	}
+	var atom struct {
+		Entries []struct {
+			Title string `xml:"title"`
+			Links []struct {
+				Href string `xml:"href,attr"`
+			} `xml:"link"`
+		} `xml:"entry"`
+	}
+	if err := xml.Unmarshal(body, &atom); err == nil && len(atom.Entries) > 0 {
+		items := make([]feedItem, 0, len(atom.Entries))
+		for _, e := range atom.Entries {
+			link := ""
+			for _, l := range e.Links {
+				if l.Href != "" {
+					link = l.Href
+					break
+				}
+			}
+			items = append(items, feedItem{Title: reSpace.ReplaceAllString(strings.TrimSpace(e.Title), " "), Link: link})
+		}
+		return items, nil
+	}
+	if rssErr != nil {
+		return nil, fmt.Errorf("RSS parse failed: %v", rssErr)
+	}
+	return nil, fmt.Errorf("no RSS <item> or Atom <entry> elements found")
+}
+
+func fetchFeedSource(src feedSource, perFeed int) feedResult {
+	res := feedResult{Name: src.Name}
+	client := &http.Client{Timeout: 20 * time.Second}
+	req, err := http.NewRequest("GET", src.URL, nil)
+	if err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("Accept", "application/rss+xml, application/atom+xml, text/xml, */*")
+	resp, err := client.Do(req)
+	if err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		res.Err = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		return res
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+	if err != nil {
+		res.Err = fmt.Sprintf("read failed: %v", err)
+		return res
+	}
+	items, err := parseFeedBody(body)
+	logf("feed %s: %d bytes, parsed %d items, err=%v", src.Name, len(body), len(items), err)
+	if err != nil {
+		res.Err = err.Error()
+		return res
+	}
+	seen := map[string]bool{}
+	deduped := make([]feedItem, 0, len(items))
+	for _, it := range items {
+		if it.Title == "" || it.Link == "" {
+			continue
+		}
+		if seen[it.Link] {
+			continue
+		}
+		seen[it.Link] = true
+		deduped = append(deduped, it)
+	}
+	res.Total = len(deduped)
+	if perFeed > 0 && len(deduped) > perFeed {
+		deduped = deduped[:perFeed]
+	}
+	res.Items = deduped
+	return res
+}
+
+func resolveFeeds(args map[string]any) []feedSource {
+	v, ok := args["feeds"]
+	if !ok || v == nil {
+		v, ok = args["feed_urls"]
+	}
+	if v == nil {
+		return defaultFeeds
+	}
+	var parts []string
+	switch x := v.(type) {
+	case string:
+		parts = strings.Split(x, ",")
+	case []any:
+		for _, e := range x {
+			if s, ok := e.(string); ok {
+				parts = append(parts, s)
+			}
+		}
+	}
+	var out []feedSource
+	for _, raw := range parts {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		matched := false
+		for _, d := range defaultFeeds {
+			if strings.EqualFold(p, d.Name) || strings.Contains(strings.ToLower(d.URL), strings.ToLower(p)) {
+				out = append(out, d)
+				matched = true
+				break
+			}
+		}
+		if !matched && strings.HasPrefix(strings.ToLower(p), "http") {
+			name := p
+			if parsed, err := url.Parse(p); err == nil {
+				name = parsed.Host
+			}
+			out = append(out, feedSource{Name: name, URL: p})
+		}
+	}
+	if len(out) == 0 {
+		return defaultFeeds
+	}
+	return out
+}
+
+var reWord = regexp.MustCompile(`[A-Za-z][A-Za-z0-9'-]{2,}`)
+var stopWords = map[string]bool{
+	"the": true, "and": true, "for": true, "with": true, "that": true, "this": true,
+	"from": true, "have": true, "has": true, "was": true, "are": true, "its": true,
+	"you": true, "your": true, "our": true, "will": true, "into": true, "about": true,
+	"after": true, "over": true, "new": true, "more": true, "not": true, "but": true,
+	"can": true, "how": true, "why": true, "what": true, "who": true, "all": true,
+}
+
+type termCount struct {
+	Term string
+	N    int
+}
+
+func commonTerms(results []feedResult, top int) []termCount {
+	counts := map[string]int{}
+	for _, r := range results {
+		for _, it := range r.Items {
+			for _, w := range reWord.FindAllString(strings.ToLower(it.Title), -1) {
+				if !stopWords[w] {
+					counts[w]++
+				}
+			}
+		}
+	}
+	out := make([]termCount, 0, len(counts))
+	for t, n := range counts {
+		out = append(out, termCount{Term: t, N: n})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].N != out[j].N {
+			return out[i].N > out[j].N
+		}
+		return out[i].Term < out[j].Term
+	})
+	if top > 0 && len(out) > top {
+		out = out[:top]
+	}
+	return out
+}
+
+// feedTrends fetches several feeds in parallel and returns grouped headlines
+// plus common-term counts so the chat model can summarise the trend.
+func feedTrends(sources []feedSource, perFeed, topTerms int) string {
+	results := make([]feedResult, len(sources))
+	var wg sync.WaitGroup
+	for i, src := range sources {
+		wg.Add(1)
+		go func(i int, src feedSource) {
+			defer wg.Done()
+			results[i] = fetchFeedSource(src, perFeed)
+		}(i, src)
+	}
+	wg.Wait()
+
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("Feed trends across %d feeds\n", len(sources)))
+	total := 0
+	for _, r := range results {
+		if r.Err == "" {
+			total += r.Total
+		}
+	}
+	sb.WriteString(fmt.Sprintf("Headlines available: %d\n", total))
+	for _, r := range results {
+		sb.WriteString(fmt.Sprintf("\n## %s", r.Name))
+		if r.Err != "" {
+			sb.WriteString(fmt.Sprintf(" - unavailable: %s\n", r.Err))
+			continue
+		}
+		sb.WriteString(fmt.Sprintf(" (total %d, showing %d)\n", r.Total, len(r.Items)))
+		for i, it := range r.Items {
+			sb.WriteString(fmt.Sprintf("%d. %s\n   %s\n", i+1, it.Title, it.Link))
+		}
+	}
+	terms := commonTerms(results, topTerms)
+	if len(terms) > 0 {
+		sb.WriteString("\n## Common terms in these headlines\n")
+		parts := make([]string, 0, len(terms))
+		for _, t := range terms {
+			parts = append(parts, fmt.Sprintf("%s (%d)", t.Term, t.N))
+		}
+		sb.WriteString(strings.Join(parts, ", ") + "\n")
+	}
+	return sb.String()
+}
+
 // ---------- AI-driven site scraper (design key from inkling) ----------
 
 var (
-	reScript  = regexp.MustCompile(`(?is)<script[^>]*>.*?</script>`)
-	reStyle   = regexp.MustCompile(`(?is)<style[^>]*>.*?</style>`)
-	reComment = regexp.MustCompile(`(?s)<!--.*?-->`)
-	reSpace   = regexp.MustCompile(`\s+`)
+	reScript   = regexp.MustCompile(`(?is)<script[^>]*>.*?</script>`)
+	reStyle    = regexp.MustCompile(`(?is)<style[^>]*>.*?</style>`)
+	reComment  = regexp.MustCompile(`(?s)<!--.*?-->`)
+	reSpace    = regexp.MustCompile(`\s+`)
 	reJSON     = regexp.MustCompile(`\{[^{}]*"xpath"[^{}]*\}`)
 	reJSONObj  = regexp.MustCompile(`\{[^{}]*\}`)
 	reXPathKey = regexp.MustCompile(`"xpath"\s*:\s*"([^"]+)"`)
@@ -388,7 +831,7 @@ func streamUntil(client *http.Client, endpoint string, body []byte, ready func(s
 		}
 		var chunk struct {
 			Choices []struct {
-				Text string `json:"text"` // /v1/completions
+				Text  string `json:"text"` // /v1/completions
 				Delta struct {
 					Content string `json:"content"` // /v1/chat/completions
 				} `json:"delta"`
@@ -581,7 +1024,7 @@ func stepTag(step string) string {
 	return step[:i]
 }
 
-func scrapeSite(rawURL string) (string, error) {
+func scrapeSite(rawURL string, contains string, max int) (string, error) {
 	t0 := time.Now()
 	u := strings.TrimSpace(rawURL)
 	if u == "" {
@@ -729,14 +1172,35 @@ func scrapeSite(rawURL string) (string, error) {
 		return "", fmt.Errorf("selector %q matched %d elements, but none had a usable headline link (text + href) - the page may be JS-rendered or login-walled", xp, len(nodes))
 	}
 
+	totalArticles := len(hits)
+	contains = strings.TrimSpace(contains)
+	if contains != "" {
+		needle := strings.ToLower(contains)
+		filtered := make([]hit, 0, len(hits))
+		for _, h := range hits {
+			if strings.Contains(strings.ToLower(h.title), needle) || strings.Contains(strings.ToLower(h.url), needle) {
+				filtered = append(filtered, h)
+			}
+		}
+		hits = filtered
+		logf("contains=%q filtered %d -> %d articles", contains, totalArticles, len(hits))
+	}
+	if max > 0 && len(hits) > max {
+		hits = hits[:max]
+		logf("max_results=%d truncated to %d articles", max, len(hits))
+	}
+
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("Site: %s\n", finalURL))
 	sb.WriteString(fmt.Sprintf("Extraction key (xpath): %s\n", xp))
-	sb.WriteString(fmt.Sprintf("Total articles: %d\n", len(hits)))
+	sb.WriteString(fmt.Sprintf("Total articles: %d\n", totalArticles))
+	if len(hits) < totalArticles {
+		sb.WriteString(fmt.Sprintf("Showing: %d\n", len(hits)))
+	}
 	for i, h := range hits {
 		sb.WriteString(fmt.Sprintf("\n%d. %s\n   %s\n", i+1, h.title, h.url))
 	}
-	logf("scrape_site done: %d articles in %s", len(hits), time.Since(t0).Round(time.Millisecond))
+	logf("list_site_news done: %d articles in %s", len(hits), time.Since(t0).Round(time.Millisecond))
 	return sb.String(), nil
 }
 
@@ -858,8 +1322,8 @@ func loadedLLMs() ([]string, error) {
 	}
 	var payload struct {
 		Models []struct {
-			Type           string `json:"type"`
-			Key            string `json:"key"`
+			Type            string `json:"type"`
+			Key             string `json:"key"`
 			LoadedInstances []struct {
 				ID string `json:"id"`
 			} `json:"loaded_instances"`
@@ -1415,20 +1879,89 @@ func normalizeMarkdown(s string) string {
 
 var tools = []toolDef{
 	{
-		Name:        "google_rss_search",
-		Description: "Search the Google News RSS/XML feed for a keyword and list every matching news title with its URL. Use this for any request to search an RSS or XML feed (e.g. 'in googleRSS search for X'). No AI involved; instant structured results.",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Search keywords, e.g. Nepal"}},"required":["query"]}`),
+		Name:        "search_bing_news",
+		Description: "Search Bing News via its RSS feed for a keyword and return matching headlines with real article URLs (Bing redirects are decoded). No AI needed, so it is instant. Use this when the user asks to search Bing News or wants a second news source.",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Search keywords, e.g. Nepal"},"max_results":{"type":"integer","description":"Optional. Maximum headlines to return. Omit for all."}},"required":["query"]}`),
 	},
 	{
-		Name:        "scrape_site",
-		Description: "Visit any news website (URL or bare domain like nepalitimes.com) and list all news article titles with their URLs. The local model designs the extraction key from the page HTML on the fly, so no selectors are hardcoded and any site layout works. No cache is kept between calls or runs; each visit starts fresh.",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","description":"Full URL or bare domain, e.g. nepalitimes.com"}},"required":["url"]}`),
+		Name:        "feed_trends",
+		Description: "Fetch several public RSS/Atom feeds in parallel and return their latest headlines grouped by source, plus common-term counts across all titles. Use when the user asks for trends or latest news across multiple sites without one keyword (TechCrunch, BBC, Reuters, The Verge, Wired, Hacker News, NYT, etc.).",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"feeds":{"type":"array","items":{"type":"string"},"description":"Optional. Feed names or URLs; omit to use the default catalog of 10 feeds."},"per_feed":{"type":"integer","description":"Optional. Maximum headlines per feed (default 8)."},"top_terms":{"type":"integer","description":"Optional. Number of common terms to count (default 15)."}}}`),
 	},
 	{
-		Name:        "page_to_markdown",
-		Description: "Fetch a webpage (URL or bare domain) and return ONLY its own main content as clean Markdown: the headline, date, body text, images, lists and quotes, in the order posted. The loaded model designs include/exclude XPaths on the fly, so nothing is hardcoded; navigation, related stories, comments, ads and sidebars are excluded. No cache is kept.",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","description":"Full URL or bare domain of the page/article to convert to Markdown"}},"required":["url"]}`),
+		Name:        "latest_news",
+		Description: "Fetch Google News' main RSS feed with NO search query and list the current top headlines with URLs. No AI needed, so it is instant. Use this when the user asks for latest/top/trending news without naming a keyword or a website (e.g. 'give me latest news').",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"max_results":{"type":"integer","description":"Optional. Maximum headlines to return. Omit for all."}}}`),
 	},
+	{
+		Name:        "search_google_news",
+		Description: "Search Google News for a keyword and return matching headlines with URLs. No AI needed, so it is instant. Use this when the user asks to search news/RSS (e.g. 'search news for Nepal').",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Search keywords, e.g. Nepal"},"max_results":{"type":"integer","description":"Optional. Maximum headlines to return (1-100). Default: 100."}},"required":["query"]}`),
+	},
+	{
+		Name:        "list_site_news",
+		Description: "Visit a news website (URL or bare domain) and list its article titles with URLs. The loaded model designs the extraction key from the HTML on the fly - no hardcoded selectors and no cache. Use this when the user asks to visit a site and list news.",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","description":"Full URL or bare domain, e.g. thehimalayantimes.com"},"contains":{"type":"string","description":"Optional keyword; keep only titles/URLs containing it (case-insensitive). Omit for all headlines."},"max_results":{"type":"integer","description":"Optional. Maximum headlines to return. Omit for all."}},"required":["url"]}`),
+	},
+	{
+		Name:        "read_page",
+		Description: "Open a URL or article and return ONLY its own main content as clean Markdown: headline, date, body text, images, lists and quotes in posting order. Navigation, related stories, comments, ads and sidebars are removed. The loaded model designs include/exclude XPaths on the fly. Use this when the user asks to open/read a page or article.",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","description":"Full URL or bare domain of the page/article to read"}},"required":["url"]}`),
+	},
+}
+
+// toolAliases keeps older prompts working while the advertised names stay short
+// and action-oriented. Aliases are not listed, so they cost no context.
+var toolAliases = map[string]string{
+	"bing_news_search":  "search_bing_news",
+	"search_bing":       "search_bing_news",
+	"bing_search":       "search_bing_news",
+	"trending_topics":   "feed_trends",
+	"analyze_feeds":     "feed_trends",
+	"rss_trends":        "feed_trends",
+	"multi_feed_news":   "feed_trends",
+	"google_news_feed":  "latest_news",
+	"top_news":          "latest_news",
+	"trending_news":     "latest_news",
+	"latest_headlines":  "latest_news",
+	"google_rss_search": "search_google_news",
+	"search_news":       "search_google_news",
+	"search_rss":        "search_google_news",
+	"scrape_site":       "list_site_news",
+	"list_news":         "list_site_news",
+	"page_to_markdown":  "read_page",
+	"read_article":      "read_page",
+}
+
+func canonicalToolName(name string) string {
+	if canonical, ok := toolAliases[strings.ToLower(strings.TrimSpace(name))]; ok {
+		return canonical
+	}
+	return strings.TrimSpace(name)
+}
+
+func argInt(args map[string]any, key string, fallback int) int {
+	v, ok := args[key]
+	if !ok || v == nil {
+		return fallback
+	}
+	var n int
+	switch x := v.(type) {
+	case float64:
+		n = int(x)
+	case int:
+		n = x
+	case string:
+		if _, err := fmt.Sscanf(x, "%d", &n); err != nil {
+			return fallback
+		}
+	default:
+		return fallback
+	}
+	if n < 1 {
+		return fallback
+	}
+	return n
 }
 
 func handleToolsCall(params json.RawMessage) toolResult {
@@ -1444,8 +1977,12 @@ func handleToolsCall(params json.RawMessage) toolResult {
 		args = map[string]any{}
 	}
 	logf("tools/call %s %s", req.Name, truncate(mustJSON(args), 300))
-	switch req.Name {
-	case "google_rss_search":
+	name := canonicalToolName(req.Name)
+	if name != strings.TrimSpace(req.Name) {
+		logf("tool alias: %s -> %s", req.Name, name)
+	}
+	switch name {
+	case "search_bing_news":
 		q, _ := args["query"].(string)
 		if strings.TrimSpace(q) == "" {
 			if _, present := args["query"]; present {
@@ -1453,12 +1990,34 @@ func handleToolsCall(params json.RawMessage) toolResult {
 			}
 			return textResult("missing required argument: query", true)
 		}
-		out, err := googleRSSSearch(q)
+		out, err := searchBingNews(q, argInt(args, "max_results", 0))
 		if err != nil {
-			return textResult("google_rss_search failed: "+err.Error(), true)
+			return textResult("search_bing_news failed: "+err.Error(), true)
 		}
 		return textResult(out, false)
-	case "scrape_site":
+	case "feed_trends":
+		out := feedTrends(resolveFeeds(args), argInt(args, "per_feed", 8), argInt(args, "top_terms", 15))
+		return textResult(out, false)
+	case "latest_news":
+		out, err := googleLatestNews(argInt(args, "max_results", 0))
+		if err != nil {
+			return textResult("latest_news failed: "+err.Error(), true)
+		}
+		return textResult(out, false)
+	case "search_google_news":
+		q, _ := args["query"].(string)
+		if strings.TrimSpace(q) == "" {
+			if _, present := args["query"]; present {
+				return textResult("argument 'query' must be a non-empty string", true)
+			}
+			return textResult("missing required argument: query", true)
+		}
+		out, err := googleRSSSearch(q, argInt(args, "max_results", 100))
+		if err != nil {
+			return textResult("search_google_news failed: "+err.Error(), true)
+		}
+		return textResult(out, false)
+	case "list_site_news":
 		raw, _ := args["url"].(string)
 		if strings.TrimSpace(raw) == "" {
 			raw, _ = args["site"].(string)
@@ -1469,12 +2028,13 @@ func handleToolsCall(params json.RawMessage) toolResult {
 			}
 			return textResult("missing required argument: url", true)
 		}
-		out, err := scrapeSite(raw)
+		contains, _ := args["contains"].(string)
+		out, err := scrapeSite(raw, contains, argInt(args, "max_results", 0))
 		if err != nil {
-			return textResult("scrape_site failed: "+err.Error(), true)
+			return textResult("list_site_news failed: "+err.Error(), true)
 		}
 		return textResult(out, false)
-	case "page_to_markdown":
+	case "read_page":
 		raw, _ := args["url"].(string)
 		if strings.TrimSpace(raw) == "" {
 			raw, _ = args["site"].(string)
@@ -1487,7 +2047,7 @@ func handleToolsCall(params json.RawMessage) toolResult {
 		}
 		out, err := pageToMarkdown(raw)
 		if err != nil {
-			return textResult("page_to_markdown failed: "+err.Error(), true)
+			return textResult("read_page failed: "+err.Error(), true)
 		}
 		return textResult(out, false)
 	default:
