@@ -39,7 +39,7 @@ func isPublicIP(ip net.IP) bool {
 	}
 	for _, cidr := range []string{
 		"169.254.0.0/16", "100.64.0.0/10", "192.0.0.0/24", "198.18.0.0/15",
-		"0.0.0.0/8", "::ffff:0:0/96", "64:ff9b:1::/48",
+		"0.0.0.0/8", "64:ff9b:1::/48",
 	} {
 		if _, block, err := net.ParseCIDR(cidr); err == nil && block.Contains(ip) {
 			return false

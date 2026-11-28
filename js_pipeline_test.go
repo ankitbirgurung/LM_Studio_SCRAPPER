@@ -58,6 +58,24 @@ setTimeout(function(){
 	return httptest.NewServer(mux)
 }
 
+func TestExtractXPaths(t *testing.T) {
+	in := `Reply: {"xpaths":["//h2/a[@href]","//article//a[@href]"]}`
+	got := extractXPaths(in)
+	if len(got) != 2 || got[0] != "//h2/a[@href]" || got[1] != "//article//a[@href]" {
+		t.Fatalf("multi-pattern parse failed: %#v", got)
+	}
+	complex := "{\"xpaths\":[\"//h3/a[@href and contains(., ' ') and substring(.,1,4) != '/']\",\"//a[contains(@href,'/') and contains(.,' ') and substring(.,1,4) != '/' and not(contains(.,'/national') or contains(.,'/politics') or contains(.,'/valley') or contains(.,'/opinion') or contains(.,'/money') or contains(.,'/sports'))]\"]}"
+	got = extractXPaths(complex)
+	if len(got) != 2 {
+		t.Fatalf("complex multi-pattern parse failed: %#v", got)
+	}
+	old := `{"xpath":"//h1//a[@href]"}`
+	got = extractXPaths(old)
+	if len(got) != 1 || got[0] != "//h1//a[@href]" {
+		t.Fatalf("legacy single-pattern parse failed: %#v", got)
+	}
+}
+
 func TestRenderPageStaticUnchanged(t *testing.T) {
 	s := testServer()
 	defer s.Close()
