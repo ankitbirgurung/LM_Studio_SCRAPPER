@@ -1680,7 +1680,57 @@ func contentCandidates(doc *html.Node, limit int) []string {
 	return out
 }
 
-func designContentKey(pageURL, snippet string, candidates []string) (contentDesign, error) {
+// contentChildEvidence lists direct children of the strongest candidate
+// containers. It is generic DOM evidence so the model can avoid excluding
+// real prose by guessing positional child numbers.
+func contentChildEvidence(doc *html.Node, candidates []string, containers int, children int) string {
+	var sb strings.Builder
+	shown := 0
+	for _, c := range candidates {
+		if shown >= containers {
+			break
+		}
+		xp := strings.TrimSpace(strings.SplitN(c, " (", 2)[0])
+		if xp == "" {
+			continue
+		}
+		nodes, err := htmlquery.QueryAll(doc, xp)
+		if err != nil || len(nodes) == 0 {
+			continue
+		}
+		root := nodes[0]
+		for _, n := range nodes {
+			if utf8.RuneCountInString(strings.TrimSpace(nodeText(n))) > utf8.RuneCountInString(strings.TrimSpace(nodeText(root))) {
+				root = n
+			}
+		}
+		sb.WriteString("CHILDREN of " + xp + ":\n")
+		i := 0
+		for ch := root.FirstChild; ch != nil; ch = ch.NextSibling {
+			if ch.Type != html.ElementNode {
+				continue
+			}
+			i++
+			if i > children {
+				break
+			}
+			text := strings.TrimSpace(nodeText(ch))
+			attrs := ""
+			if id := strings.TrimSpace(nodeAttr(ch, "id")); id != "" {
+				attrs += " id=" + id
+			}
+			if cls := strings.TrimSpace(nodeAttr(ch, "class")); cls != "" {
+				attrs += " class=" + truncate(cls, 60)
+			}
+			sb.WriteString(fmt.Sprintf("  div[%d] tag=%s%s chars=%d text=%q\n", i,
+				ch.Data, attrs, utf8.RuneCountInString(text), truncate(text, 80)))
+		}
+		shown++
+	}
+	return sb.String()
+}
+
+func designContentKey(pageURL, snippet string, candidates []string, childEvidence string) (contentDesign, error) {
 	model, err := pickLoadedModel()
 	if err != nil {
 		return contentDesign{}, err
@@ -1693,9 +1743,10 @@ func designContentKey(pageURL, snippet string, candidates []string) (contentDesi
 		"Choose from CANDIDATE CONTAINERS when possible (do not invent //article if it is not listed). exclude is an array and may be empty. " +
 		"Exclude navigation, related stories, comments, ads and sidebars. " +
 		"Prefer the narrowest container that contains the whole article body, not a layout/grid wrapper; a smaller candidate that excludes related stories is better than a larger column. " +
-		"Exclude patterns must select descendants INSIDE the included container, never the container itself or its ancestors.\n" +
+		"Exclude patterns must select descendants INSIDE the included container, never the container itself or its ancestors. " +
+		"Use CHILD EVIDENCE: do not exclude a child that contains article prose (high text chars); exclude only small/clearly non-content children.\n" +
 		"CANDIDATE CONTAINERS (pick include from these when possible):\n" + strings.Join(candidates, "\n") + "\n" +
-		"HTML:\n" + snippet + "\nAnswer:"
+		childEvidence + "\nHTML:\n" + snippet + "\nAnswer:"
 
 	body, err := json.Marshal(map[string]any{
 		"model": model, "prompt": prompt, "max_tokens": 700, "temperature": 0, "stream": true,
@@ -1751,7 +1802,9 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 
 	// One structured design answer. If it is unusable, report failure rather
 	// than asking the model again or trying other tools.
-	d, derr := designContentKey(finalURL, snippet, contentCandidates(doc, 16))
+	candidates := contentCandidates(doc, 16)
+	childEvidence := contentChildEvidence(doc, candidates, 4, 8)
+	d, derr := designContentKey(finalURL, snippet, candidates, childEvidence)
 	if derr != nil {
 		return "", derr
 	}
@@ -1785,6 +1838,9 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 			bestLen, root = l, n
 		}
 	}
+	rootText := strings.TrimSpace(nodeText(root))
+	rootLen := utf8.RuneCountInString(rootText)
+	skippedText := 0
 	skip := map[*html.Node]bool{}
 	var excludeExprs []string
 	for _, raw := range d.Excludes {
@@ -1804,6 +1860,9 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 				if x == root || isAncestorOf(x, root) {
 					continue // exclude must be inside the include, never the container
 				}
+				if isAncestorOf(root, x) {
+					skippedText += utf8.RuneCountInString(strings.TrimSpace(nodeText(x)))
+				}
 				skip[x] = true
 				used = true
 			}
@@ -1812,11 +1871,16 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 			}
 		}
 	}
+	if rootLen > 0 && skippedText*5 > rootLen {
+		return "", fmt.Errorf("exclude patterns %v would remove %d of %d text chars from the included container; treating this as a failed design instead of returning clipped content",
+			excludeExprs, skippedText, rootLen)
+	}
 	md := normalizeMarkdown(renderMarkdown(root, skip, base))
-	if utf8.RuneCountInString(strings.TrimSpace(md)) < 120 {
+	mdLen := utf8.RuneCountInString(strings.TrimSpace(md))
+	if mdLen < 120 {
 		return "", fmt.Errorf("include XPaths %v produced almost no readable text; the page cannot be converted cleanly", includeExprs)
 	}
-	logf("page_to_markdown: %d chars from %s (include=%v exclude=%v)", utf8.RuneCountInString(md), finalURL, includeExprs, excludeExprs)
+	logf("page_to_markdown: %d chars from %s (include=%v exclude=%v)", mdLen, finalURL, includeExprs, excludeExprs)
 	return md, nil
 }
 
