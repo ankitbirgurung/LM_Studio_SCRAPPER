@@ -78,10 +78,10 @@ func TestMCPContract(t *testing.T) {
 	if err := json.Unmarshal(got[1].Result, &tl); err != nil {
 		t.Fatalf("tools/list result invalid: %v", err)
 	}
-	if len(tl.Tools) != 6 {
-		t.Fatalf("expected 6 tools, got %d", len(tl.Tools))
+	if len(tl.Tools) != 5 {
+		t.Fatalf("expected 5 tools, got %d", len(tl.Tools))
 	}
-	want := map[string]bool{"search_bing_news": false, "feed_trends": false, "latest_news": false, "search_google_news": false, "list_site_news": false, "read_page": false}
+	want := map[string]bool{"search_bing_news": false, "feed_trends": false, "search_google_news": false, "list_site_news": false, "read_page": false}
 	for _, tool := range tl.Tools {
 		if _, ok := want[tool.Name]; ok {
 			want[tool.Name] = true

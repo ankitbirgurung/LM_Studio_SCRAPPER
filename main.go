@@ -25,10 +25,9 @@ import (
 )
 
 const (
-	lmEndpoint        = "http://127.0.0.1:1234/v1/chat/completions"
-	lmCompletions     = "http://127.0.0.1:1234/v1/completions"
-	googleNewsFeedURL = "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en"
-	userAgent         = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+	lmEndpoint    = "http://127.0.0.1:1234/v1/chat/completions"
+	lmCompletions = "http://127.0.0.1:1234/v1/completions"
+	userAgent     = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 )
 
 // Time budgets. LM Studio's MCP client times tool calls out at ~30s, so a
@@ -176,74 +175,6 @@ func googleRSSSearch(query string, max int) (string, error) {
 		lastErr = fmt.Errorf("unknown feed error")
 	}
 	return "", fmt.Errorf("RSS search for %q failed after %d attempts: %w", query, maxAttempts, lastErr)
-}
-
-// googleLatestNews fetches Google News' main RSS feed with no search query.
-func googleLatestNews(max int) (string, error) {
-	client := &http.Client{Timeout: 20 * time.Second}
-	const maxAttempts = 3
-	var lastErr error
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if attempt > 0 {
-			time.Sleep(time.Duration(attempt*2) * time.Second)
-		}
-		req, err := http.NewRequest("GET", googleNewsFeedURL, nil)
-		if err != nil {
-			lastErr = fmt.Errorf("build request: %w", err)
-			continue
-		}
-		req.Header.Set("User-Agent", userAgent)
-		resp, err := client.Do(req)
-		if err != nil {
-			lastErr = fmt.Errorf("request failed (network/DNS): %w", err)
-			continue
-		}
-		if resp.StatusCode == 429 || resp.StatusCode >= 500 {
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			lastErr = fmt.Errorf("feed returned HTTP %d (rate-limited or server error)", resp.StatusCode)
-			continue
-		}
-		if resp.StatusCode != 200 {
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			return "", fmt.Errorf("feed returned HTTP %d", resp.StatusCode)
-		}
-		var feed rssFeed
-		err = decodeXML(resp, &feed)
-		resp.Body.Close()
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		items := feed.Channel.Items
-		total := len(items)
-		if max > 0 && len(items) > max {
-			items = items[:max]
-		}
-		var sb strings.Builder
-		sb.WriteString("Latest headlines from Google News (no search query)\n")
-		sb.WriteString(fmt.Sprintf("Source: %s\n", feed.Channel.Title))
-		sb.WriteString(fmt.Sprintf("Total matches: %d\n", total))
-		if len(items) < total {
-			sb.WriteString(fmt.Sprintf("Showing: %d\n", len(items)))
-		}
-		n := 0
-		for _, it := range items {
-			title := strings.TrimSpace(it.Title)
-			link := rssItemLink(it)
-			if title == "" || link == "" {
-				continue
-			}
-			n++
-			sb.WriteString(fmt.Sprintf("\n%d. %s\n   %s\n", n, title, link))
-		}
-		return sb.String(), nil
-	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("unknown feed error")
-	}
-	return "", fmt.Errorf("latest news feed failed after %d attempts: %w", maxAttempts, lastErr)
 }
 
 // bingRealLink unwraps Bing's apiclick.aspx redirect to the real article URL.
@@ -603,18 +534,29 @@ func feedTrends(sources []feedSource, perFeed, topTerms int) string {
 // ---------- AI-driven site scraper (design key from inkling) ----------
 
 var (
-	reScript   = regexp.MustCompile(`(?is)<script[^>]*>.*?</script>`)
-	reStyle    = regexp.MustCompile(`(?is)<style[^>]*>.*?</style>`)
-	reComment  = regexp.MustCompile(`(?s)<!--.*?-->`)
-	reSpace    = regexp.MustCompile(`\s+`)
-	reJSON     = regexp.MustCompile(`\{[^{}]*"xpath"[^{}]*\}`)
-	reJSONObj  = regexp.MustCompile(`\{[^{}]*\}`)
-	reXPathKey = regexp.MustCompile(`"xpath"\s*:\s*"([^"]+)"`)
+	reScript      = regexp.MustCompile(`(?is)<script[^>]*>.*?</script>`)
+	reStyle       = regexp.MustCompile(`(?is)<style[^>]*>.*?</style>`)
+	reComment     = regexp.MustCompile(`(?s)<!--.*?-->`)
+	reSpace       = regexp.MustCompile(`\s+`)
+	reJSON        = regexp.MustCompile(`\{[^{}]*"xpath"[^{}]*\}`)
+	reJSONObj     = regexp.MustCompile(`\{[^{}]*\}`)
+	reXPathKey    = regexp.MustCompile(`"xpath"\s*:\s*"([^"]+)"`)
+	reArticleLink = regexp.MustCompile(`(?is)<a\s[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>`)
+	rePathDigits  = regexp.MustCompile(`/[0-9]{4}/|/[0-9]{6,}/`)
 )
 
 type designKey struct {
 	XPath   string
 	RawFrom string // what inkling replied (for diagnostics)
+}
+
+func fetchRenderedPage(rawURL string, args map[string]any) (string, string, error) {
+	body, finalURL, probe, err := RenderPage(rawURL, pageRenderOptionsFromArgs(args))
+	if err != nil {
+		return "", "", err
+	}
+	logf("page probe: candidates=%d scripts=%d shell=%v", probe.Candidates, probe.Scripts, probe.ShellLike)
+	return body, finalURL, nil
 }
 
 func fetchPage(rawURL string) (body string, finalURL string, err error) {
@@ -665,6 +607,46 @@ func cleanSnippet(page string, max int) string {
 	}
 	s = reSpace.ReplaceAllString(s, " ")
 	return cutString(s, max)
+}
+
+// articleSnippet centers the design prompt on a real article-like link rather
+// than the first heading (which is often a site header/navigation on portals).
+func articleSnippet(page string, max int) string {
+	s := reScript.ReplaceAllString(page, " ")
+	s = reStyle.ReplaceAllString(s, " ")
+	s = reComment.ReplaceAllString(s, " ")
+	idx := -1
+	for _, m := range reArticleLink.FindAllStringSubmatchIndex(s, -1) {
+		if len(m) < 6 {
+			continue
+		}
+		href := s[m[2]:m[3]]
+		txt := strings.TrimSpace(reSpace.ReplaceAllString(mustStripTags(s[m[4]:m[5]]), " "))
+		if utf8.RuneCountInString(txt) < 18 {
+			continue
+		}
+		if !strings.Contains(href, "-") && !rePathDigits.MatchString(href) {
+			continue
+		}
+		idx = m[0]
+		break
+	}
+	if idx < 0 {
+		return cleanSnippet(page, max)
+	}
+	if idx > 500 {
+		s = s[idx-500:]
+	}
+	s = reSpace.ReplaceAllString(s, " ")
+	return cutString(s, max)
+}
+
+func mustStripTags(s string) string {
+	doc, err := htmlquery.Parse(strings.NewReader("<div>" + s + "</div>"))
+	if err != nil {
+		return s
+	}
+	return htmlquery.InnerText(doc)
 }
 
 // pickLoadedModel returns the model to use for design probes: the
@@ -725,6 +707,10 @@ func designKeyWithInkling(pageURL, snippet, previousXPath, failureHint string) (
 	prompt := "Task: design an XPath that selects one news article headline link per article on this site: " + pageURL + "\n" +
 		"Below is raw HTML from the homepage. Find the repeating markup that wraps each article headline: an <a href> that leads to the story and whose visible text is the headline. " +
 		"The <a> may wrap a heading (<a><h3>title</h3></a>) or sit inside one (<h3><a>title</a></h3>). Do not assume a nesting - read the HTML and choose the form that actually appears.\n" +
+		"Do NOT select navigation links, section links, menu items, footer links, or header links. " +
+		"Select only real article headlines: their text is a full sentence/headline, and their URL usually has a dated path or a long hyphenated slug. " +
+		"Prefer a repeating article container; avoid XPath based on header/nav landmarks or following-sibling of a header. " +
+		"Strong generic article markers are data-link-type='article' and data-editable='headline' - use them when present.\n" +
 		"\nHTML:\n" + snippet + "\n"
 	if previousXPath != "" {
 		prompt += fmt.Sprintf("\n%s The previous attempt %q failed. Choose a DIFFERENT structure that matches the HTML above.\n", failureHint, previousXPath)
@@ -1024,7 +1010,7 @@ func stepTag(step string) string {
 	return step[:i]
 }
 
-func scrapeSite(rawURL string, contains string, max int) (string, error) {
+func scrapeSite(rawURL string, contains string, max int, args map[string]any) (string, error) {
 	t0 := time.Now()
 	u := strings.TrimSpace(rawURL)
 	if u == "" {
@@ -1035,16 +1021,16 @@ func scrapeSite(rawURL string, contains string, max int) (string, error) {
 	}
 
 	// No page cache: every scrape fetches the site fresh.
-	page, finalURL, err := fetchPage(u)
+	page, finalURL, err := fetchRenderedPage(u, args)
 	if err != nil {
-		return "", fmt.Errorf("could not fetch %s: %v", u, err)
+		return "", fmt.Errorf("could not fetch %s: %w", u, err)
 	}
 
 	base := finalURL
 	if parsed, e := url.Parse(finalURL); e == nil {
 		base = parsed.Scheme + "://" + parsed.Host
 	}
-	snippet := cleanSnippet(page, 3000)
+	snippet := articleSnippet(page, 3000)
 
 	doc, err := htmlquery.Parse(strings.NewReader(page))
 	if err != nil {
@@ -1055,7 +1041,7 @@ func scrapeSite(rawURL string, contains string, max int) (string, error) {
 
 	type hit struct{ title, url string }
 	extractHits := func(nodes []*html.Node) []hit {
-		seen := map[string]bool{}
+		seen := map[string]int{}
 		var hits []hit
 		for _, n := range nodes {
 			a := n
@@ -1078,16 +1064,21 @@ func scrapeSite(rawURL string, contains string, max int) (string, error) {
 				continue
 			}
 			href := strings.TrimSpace(htmlquery.SelectAttr(a, "href"))
-			text := reSpace.ReplaceAllString(htmlquery.InnerText(a), " ")
-			text = strings.TrimSpace(text)
+			text := visibleText(a)
 			if href == "" || text == "" {
 				continue
 			}
 			abs := absolute(base, href)
-			if seen[abs] {
+			if isNavLike(a, text, abs) {
 				continue
 			}
-			seen[abs] = true
+			if idx, ok := seen[abs]; ok {
+				if utf8.RuneCountInString(text) > utf8.RuneCountInString(hits[idx].title) {
+					hits[idx].title = text
+				}
+				continue
+			}
+			seen[abs] = len(hits)
 			hits = append(hits, hit{title: text, url: abs})
 		}
 		return hits
@@ -1144,6 +1135,19 @@ func scrapeSite(rawURL string, contains string, max int) (string, error) {
 		xp = x
 		nodes, qerr = tryCandidates(doc, xp)
 		hits = extractHits(nodes)
+		if len(hits) == 0 {
+			for _, g := range genericArticleXPaths {
+				gn, gerr := htmlquery.QueryAll(doc, g)
+				if gerr != nil || len(gn) == 0 {
+					continue
+				}
+				if gh := extractHits(gn); len(gh) > 0 {
+					nodes, xp, hits = gn, g, gh
+					logf("generic article fallback matched %d headlines with %s", len(gh), g)
+					break
+				}
+			}
+		}
 		if len(hits) >= minArticles && !lowCoverage(len(hits), candidate) {
 			break
 		}
@@ -1152,7 +1156,7 @@ func scrapeSite(rawURL string, contains string, max int) (string, error) {
 			case qerr != nil:
 				prevHint = fmt.Sprintf("The previous xpath was invalid XPath: %v. Choose a valid one.", qerr)
 			case len(hits) == 0:
-				prevHint = "The previous xpath matched zero elements."
+				prevHint = fmt.Sprintf("The previous xpath matched %d elements but none were usable article headlines (navigation/short links were rejected). Prefer links marked data-link-type='article' or containers with data-editable='headline'.", len(nodes))
 			case lowCoverage(len(hits), candidate):
 				prevHint = fmt.Sprintf("The previous xpath matched only %d of about %d headline links on this page. The link may wrap the heading (<a><h3>title</h3></a>) OR be inside it (<h3><a>title</a></h3>); inspect the HTML and choose the structure that covers all articles.", len(hits), candidate)
 			default:
@@ -1204,9 +1208,72 @@ func scrapeSite(rawURL string, contains string, max int) (string, error) {
 	return sb.String(), nil
 }
 
-// headlineCandidateCount counts plausible headline links on the page regardless
-// of markup: anchors with meaningful text and a real href. Used purely as a
-// generic coverage signal to detect a too-narrow designer key.
+var genericArticleXPaths = []string{
+	`//a[@data-link-type='article']`,
+	`//a[.//*[@data-editable='headline']]`,
+	`//h1//a[@href]`,
+	`//h2//a[@href]`,
+	`//h3//a[@href]`,
+	`//h4//a[@href]`,
+	`//a[.//h1 or .//h2 or .//h3 or .//h4]`,
+}
+
+// visibleText returns the human-readable headline of a link, preferring
+// elements explicitly marked as a headline and stripping script/style noise.
+func visibleText(n *html.Node) string {
+	if h := htmlquery.FindOne(n, ".//*[@data-editable='headline']"); h != nil {
+		if t := strings.TrimSpace(reSpace.ReplaceAllString(htmlquery.InnerText(h), " ")); t != "" {
+			return t
+		}
+	}
+	if h := htmlquery.FindOne(n, ".//*[contains(@class,'headline')]"); h != nil {
+		if t := strings.TrimSpace(reSpace.ReplaceAllString(htmlquery.InnerText(h), " ")); t != "" {
+			return t
+		}
+	}
+	var b bytes.Buffer
+	_ = html.Render(&b, n)
+	s := reScript.ReplaceAllString(b.String(), " ")
+	s = reStyle.ReplaceAllString(s, " ")
+	s = reComment.ReplaceAllString(s, " ")
+	d, err := htmlquery.Parse(strings.NewReader(s))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(reSpace.ReplaceAllString(htmlquery.InnerText(d), " "))
+}
+
+// isNavLike filters generic navigation/section links without site-specific selectors.
+func isNavLike(n *html.Node, text, abs string) bool {
+	for p := n; p != nil; p = p.Parent {
+		if p.Type != html.ElementNode {
+			continue
+		}
+		tag := strings.ToLower(p.Data)
+		if tag == "nav" || tag == "header" || tag == "footer" {
+			return true
+		}
+		if strings.EqualFold(nodeAttr(p, "role"), "navigation") {
+			return true
+		}
+	}
+	if utf8.RuneCountInString(text) < 12 {
+		return true
+	}
+	if u, err := url.Parse(abs); err == nil {
+		p := strings.Trim(u.Path, "/")
+		if p == "" || p == "#" {
+			return true
+		}
+		segs := strings.Split(p, "/")
+		if len(segs) <= 1 && !rePathDigits.MatchString("/"+p) &&
+			!strings.Contains(p, "-") && utf8.RuneCountInString(text) < 28 {
+			return true
+		}
+	}
+	return false
+}
+
 func headlineCandidateCount(doc *html.Node) int {
 	anchors, err := htmlquery.QueryAll(doc, "//a[@href]")
 	if err != nil {
@@ -1492,7 +1559,7 @@ func designContentKey(pageURL, snippet, prevInclude, prevExclude, hint string) (
 
 // pageToMarkdown fetches a page, asks the loaded model for a content container
 // (and exclusions), and renders just that content as Markdown. No cache.
-func pageToMarkdown(rawURL string) (string, error) {
+func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 	u := strings.TrimSpace(rawURL)
 	if u == "" {
 		return "", fmt.Errorf("no url given")
@@ -1500,7 +1567,7 @@ func pageToMarkdown(rawURL string) (string, error) {
 	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
 		u = "https://" + u
 	}
-	page, finalURL, err := fetchPage(u)
+	page, finalURL, err := fetchRenderedPage(u, args)
 	if err != nil {
 		return "", fmt.Errorf("could not fetch %s: %w", u, err)
 	}
@@ -1889,11 +1956,6 @@ var tools = []toolDef{
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"feeds":{"type":"array","items":{"type":"string"},"description":"Optional. Feed names or URLs; omit to use the default catalog of 10 feeds."},"per_feed":{"type":"integer","description":"Optional. Maximum headlines per feed (default 8)."},"top_terms":{"type":"integer","description":"Optional. Number of common terms to count (default 15)."}}}`),
 	},
 	{
-		Name:        "latest_news",
-		Description: "Fetch Google News' main RSS feed with NO search query and list the current top headlines with URLs. No AI needed, so it is instant. Use this when the user asks for latest/top/trending news without naming a keyword or a website (e.g. 'give me latest news').",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"max_results":{"type":"integer","description":"Optional. Maximum headlines to return. Omit for all."}}}`),
-	},
-	{
 		Name:        "search_google_news",
 		Description: "Search Google News for a keyword and return matching headlines with URLs. No AI needed, so it is instant. Use this when the user asks to search news/RSS (e.g. 'search news for Nepal').",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Search keywords, e.g. Nepal"},"max_results":{"type":"integer","description":"Optional. Maximum headlines to return (1-100). Default: 100."}},"required":["query"]}`),
@@ -1901,12 +1963,12 @@ var tools = []toolDef{
 	{
 		Name:        "list_site_news",
 		Description: "Visit a news website (URL or bare domain) and list its article titles with URLs. The loaded model designs the extraction key from the HTML on the fly - no hardcoded selectors and no cache. Use this when the user asks to visit a site and list news.",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","description":"Full URL or bare domain, e.g. thehimalayantimes.com"},"contains":{"type":"string","description":"Optional keyword; keep only titles/URLs containing it (case-insensitive). Omit for all headlines."},"max_results":{"type":"integer","description":"Optional. Maximum headlines to return. Omit for all."}},"required":["url"]}`),
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","description":"Full URL or bare domain, e.g. thehimalayantimes.com"},"contains":{"type":"string","description":"Optional keyword; keep only titles/URLs containing it (case-insensitive). Omit for all headlines."},"max_results":{"type":"integer","description":"Optional. Maximum headlines to return. Omit for all."},"render_js":{"type":"string","enum":["auto","true","false"],"description":"Optional. auto (default) probes the static DOM first and only uses Goja if needed; true forces JS; false stays static."},"wait_for":{"type":"string","description":"Optional selector/XPath/text to wait for after JS runs."},"settle_ms":{"type":"integer","description":"Optional. Quiet period after the last timer/network task (default 400)."}},"required":["url"]}`),
 	},
 	{
 		Name:        "read_page",
 		Description: "Open a URL or article and return ONLY its own main content as clean Markdown: headline, date, body text, images, lists and quotes in posting order. Navigation, related stories, comments, ads and sidebars are removed. The loaded model designs include/exclude XPaths on the fly. Use this when the user asks to open/read a page or article.",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","description":"Full URL or bare domain of the page/article to read"}},"required":["url"]}`),
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","description":"Full URL or bare domain of the page/article to read"},"render_js":{"type":"string","enum":["auto","true","false"],"description":"Optional. auto (default) probes first; true forces Goja JS; false stays static."},"wait_for":{"type":"string","description":"Optional selector/XPath/text to wait for after JS runs."},"settle_ms":{"type":"integer","description":"Optional. Quiet period after the last timer/network task (default 400)."}},"required":["url"]}`),
 	},
 }
 
@@ -1920,10 +1982,6 @@ var toolAliases = map[string]string{
 	"analyze_feeds":     "feed_trends",
 	"rss_trends":        "feed_trends",
 	"multi_feed_news":   "feed_trends",
-	"google_news_feed":  "latest_news",
-	"top_news":          "latest_news",
-	"trending_news":     "latest_news",
-	"latest_headlines":  "latest_news",
 	"google_rss_search": "search_google_news",
 	"search_news":       "search_google_news",
 	"search_rss":        "search_google_news",
@@ -1998,12 +2056,6 @@ func handleToolsCall(params json.RawMessage) toolResult {
 	case "feed_trends":
 		out := feedTrends(resolveFeeds(args), argInt(args, "per_feed", 8), argInt(args, "top_terms", 15))
 		return textResult(out, false)
-	case "latest_news":
-		out, err := googleLatestNews(argInt(args, "max_results", 0))
-		if err != nil {
-			return textResult("latest_news failed: "+err.Error(), true)
-		}
-		return textResult(out, false)
 	case "search_google_news":
 		q, _ := args["query"].(string)
 		if strings.TrimSpace(q) == "" {
@@ -2029,7 +2081,7 @@ func handleToolsCall(params json.RawMessage) toolResult {
 			return textResult("missing required argument: url", true)
 		}
 		contains, _ := args["contains"].(string)
-		out, err := scrapeSite(raw, contains, argInt(args, "max_results", 0))
+		out, err := scrapeSite(raw, contains, argInt(args, "max_results", 0), args)
 		if err != nil {
 			return textResult("list_site_news failed: "+err.Error(), true)
 		}
@@ -2045,7 +2097,7 @@ func handleToolsCall(params json.RawMessage) toolResult {
 			}
 			return textResult("missing required argument: url", true)
 		}
-		out, err := pageToMarkdown(raw)
+		out, err := pageToMarkdown(raw, args)
 		if err != nil {
 			return textResult("read_page failed: "+err.Error(), true)
 		}
