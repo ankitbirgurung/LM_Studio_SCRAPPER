@@ -535,7 +535,6 @@ var (
 	reXPathKey    = regexp.MustCompile(`"xpath"\s*:\s*"([^"]+)"`)
 	reXPathsKey   = regexp.MustCompile(`"xpaths"\s*:\s*\[([^\]]*)\]`)
 	reArticleLink = regexp.MustCompile(`(?is)<a\s[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>`)
-	rePathDigits  = regexp.MustCompile(`/[0-9]{4}/|/[0-9]{6,}/`)
 )
 
 // jsonSchemaFormat asks LM Studio for strict structured output. This is a
@@ -651,12 +650,8 @@ func articleSnippet(page string, max int) string {
 		if len(m) < 6 {
 			continue
 		}
-		href := s[m[2]:m[3]]
 		txt := strings.TrimSpace(reSpace.ReplaceAllString(mustStripTags(s[m[4]:m[5]]), " "))
-		if utf8.RuneCountInString(txt) < 18 {
-			continue
-		}
-		if !strings.Contains(href, "-") && !rePathDigits.MatchString(href) {
+		if utf8.RuneCountInString(txt) < 12 {
 			continue
 		}
 		idx = m[0]
@@ -1160,9 +1155,6 @@ func scrapeSite(rawURL string, contains string, max int, args map[string]any) (s
 				continue
 			}
 			abs := absolute(base, href)
-			if isNavLike(a, text, abs) {
-				continue
-			}
 			if idx, ok := seen[abs]; ok {
 				if utf8.RuneCountInString(text) > utf8.RuneCountInString(hits[idx].title) {
 					hits[idx].title = text
@@ -1255,9 +1247,6 @@ func scrapeSite(rawURL string, contains string, max int, args map[string]any) (s
 	if len(hits) == 0 {
 		return "", fmt.Errorf("selector %q matched %d elements, but none had a usable headline link (text + href) - the page may be JS-rendered or login-walled", xp, len(nodes))
 	}
-	if lowCoverage(len(hits), candidate) {
-		return "", fmt.Errorf("selector %q matched only %d of about %d real article links; the site does not allow reliable extraction", xp, len(hits), candidate)
-	}
 
 	totalArticles := len(hits)
 	contains = strings.TrimSpace(contains)
@@ -1316,81 +1305,60 @@ func visibleText(n *html.Node) string {
 	return strings.TrimSpace(reSpace.ReplaceAllString(htmlquery.InnerText(d), " "))
 }
 
-// isNavLike filters generic navigation/section links without site-specific selectors.
-func isNavLike(n *html.Node, text, abs string) bool {
-	for p := n; p != nil; p = p.Parent {
-		if p.Type != html.ElementNode {
-			continue
-		}
-		tag := strings.ToLower(p.Data)
-		if tag == "nav" || tag == "header" || tag == "footer" {
-			return true
-		}
-		if strings.EqualFold(nodeAttr(p, "role"), "navigation") {
-			return true
-		}
-	}
-	if utf8.RuneCountInString(text) < 12 {
-		return true
-	}
-	if u, err := url.Parse(abs); err == nil {
-		p := strings.Trim(u.Path, "/")
-		if p == "" || p == "#" {
-			return true
-		}
-		segs := strings.Split(p, "/")
-		taxonomy := map[string]bool{
-			"author": true, "authors": true, "profile": true, "user": true,
-			"tag": true, "tags": true, "topic": true, "topics": true,
-			"category": true, "categories": true, "section": true,
-			"search": true, "page": true, "about": true, "contact": true,
-		}
-		if len(segs) > 0 && taxonomy[strings.ToLower(segs[0])] {
-			return true
-		}
-		if !rePathDigits.MatchString("/" + p) {
-			last := segs[len(segs)-1]
-			longSlug := strings.Count(last, "-") >= 2 && utf8.RuneCountInString(text) >= 25
-			if !longSlug {
-				return true // section/navigation path, not a story
-			}
-		}
-	}
-	return false
-}
-
-// looksLikeArticleHref distinguishes story URLs from section/navigation URLs
-// without hardcoding any site-specific path.
-func looksLikeArticleHref(href, text string) bool {
-	u, err := url.Parse(strings.TrimSpace(href))
-	if err != nil {
-		return false
-	}
-	p := strings.Trim(u.Path, "/")
-	if p == "" {
-		return false
-	}
-	if rePathDigits.MatchString("/" + p) {
-		return true
-	}
-	return strings.Count(p, "-") >= 2 && utf8.RuneCountInString(text) >= 25
-}
-
-// articleExamples returns short outerHTML samples of real article links. These
-// are evidence for the model, not fallback selectors.
+// articleExamples returns outerHTML samples from the most repeated structural
+// groups of links on the page. This is generic DOM evidence, not a selector list.
 func articleExamples(doc *html.Node, limit int) []string {
 	anchors, err := htmlquery.QueryAll(doc, "//a[@href]")
 	if err != nil {
 		return nil
 	}
-	var out []string
+	type group struct {
+		nodes []*html.Node
+		chars int
+	}
+	groups := map[string]*group{}
 	for _, a := range anchors {
 		href := strings.TrimSpace(htmlquery.SelectAttr(a, "href"))
+		lh := strings.ToLower(href)
 		text := visibleText(a)
-		if href == "" || text == "" || utf8.RuneCountInString(text) < 18 ||
-			isNavLike(a, text, href) || !looksLikeArticleHref(href, text) {
+		if href == "" || lh == "#" || strings.HasPrefix(lh, "javascript:") ||
+			strings.HasPrefix(lh, "mailto:") || utf8.RuneCountInString(text) < 12 ||
+			inSemanticChrome(a) {
 			continue
 		}
+		sig := linkSignature(a)
+		if sig == "" {
+			continue
+		}
+		g := groups[sig]
+		if g == nil {
+			g = &group{}
+			groups[sig] = g
+		}
+		g.nodes = append(g.nodes, a)
+		g.chars += utf8.RuneCountInString(text)
+	}
+
+	var ranked []*group
+	for _, g := range groups {
+		if len(g.nodes) >= 3 {
+			ranked = append(ranked, g)
+		}
+	}
+	sort.Slice(ranked, func(i, j int) bool {
+		ai, aj := ranked[i].chars/len(ranked[i].nodes), ranked[j].chars/len(ranked[j].nodes)
+		if ai != aj {
+			return ai > aj
+		}
+		return len(ranked[i].nodes) > len(ranked[j].nodes)
+	})
+
+	var out []string
+	for _, g := range ranked {
+		if len(out) >= limit {
+			break
+		}
+		a := g.nodes[0]
 		var b bytes.Buffer
 		card := a
 		for p := a.Parent; p != nil; p = p.Parent {
@@ -1401,11 +1369,39 @@ func articleExamples(doc *html.Node, limit int) []string {
 		}
 		_ = html.Render(&b, card)
 		out = append(out, cutString(b.String(), 600))
-		if len(out) >= limit {
-			break
-		}
 	}
 	return out
+}
+
+func inSemanticChrome(n *html.Node) bool {
+	for p := n; p != nil; p = p.Parent {
+		if p.Type != html.ElementNode {
+			continue
+		}
+		switch strings.ToLower(p.Data) {
+		case "nav", "header", "footer", "aside":
+			return true
+		}
+		if strings.EqualFold(nodeAttr(p, "role"), "navigation") {
+			return true
+		}
+	}
+	return false
+}
+
+// linkSignature builds a short structural signature from the link's ancestors
+// (tags + literal class attributes). It contains no site-specific vocabulary.
+func linkSignature(a *html.Node) string {
+	p := a.Parent
+	if p == nil {
+		return ""
+	}
+	parts := []string{}
+	for i := 0; p != nil && p.Type == html.ElementNode && i < 2; i++ {
+		parts = append([]string{fmt.Sprintf("%s[%s]", strings.ToLower(p.Data), strings.TrimSpace(nodeAttr(p, "class")))}, parts...)
+		p = p.Parent
+	}
+	return strings.Join(parts, "/")
 }
 
 func headlineCandidateCount(doc *html.Node) int {
@@ -1417,22 +1413,14 @@ func headlineCandidateCount(doc *html.Node) int {
 	for _, a := range anchors {
 		href := strings.TrimSpace(htmlquery.SelectAttr(a, "href"))
 		lh := strings.ToLower(href)
-		if href == "" || strings.HasPrefix(href, "#") || strings.HasPrefix(lh, "javascript:") || strings.HasPrefix(lh, "mailto:") {
+		if href == "" || lh == "#" || strings.HasPrefix(lh, "javascript:") || strings.HasPrefix(lh, "mailto:") {
 			continue
 		}
-		text := visibleText(a)
-		if utf8.RuneCountInString(text) < 18 || isNavLike(a, text, href) || !looksLikeArticleHref(href, text) {
-			continue
+		if utf8.RuneCountInString(visibleText(a)) >= 12 {
+			n++
 		}
-		n++
 	}
 	return n
-}
-
-// lowCoverage reports whether a key matched suspiciously few links compared
-// with the number of plausible headline links available on the page.
-func lowCoverage(hits, candidate int) bool {
-	return candidate >= 12 && hits*3 < candidate
 }
 
 // tryCandidates runs xp plus its mirrored variants and returns the first
@@ -1633,28 +1621,23 @@ func contentSnippet(page string, max int) string {
 // contentCandidates derives a small list of likely main-content containers from
 // semantic HTML. These are evidence for the model, not hardcoded site rules.
 func contentCandidates(doc *html.Node, limit int) []string {
-	nodes, _ := htmlquery.QueryAll(doc, "//article|//main|//div[@itemprop='articleBody']|//div[contains(@class,'article')]")
+	nodes, _ := htmlquery.QueryAll(doc, "//article|//main|//section|//div[@id]|//*[@itemprop]")
 	type cand struct {
 		xp    string
 		chars int
 	}
 	var list []cand
 	for _, n := range nodes {
+		tag := strings.ToLower(n.Data)
+		id := strings.TrimSpace(nodeAttr(n, "id"))
 		xp := ""
-		if id := strings.TrimSpace(nodeAttr(n, "id")); id != "" {
+		if id != "" {
 			xp = fmt.Sprintf("//*[@id='%s']", id)
-		} else {
-			classes := strings.Fields(nodeAttr(n, "class"))
-			for _, c := range classes {
-				lc := strings.ToLower(c)
-				if strings.Contains(lc, "article") || strings.Contains(lc, "content") || strings.Contains(lc, "story") {
-					xp = fmt.Sprintf("//*[contains(concat(' ',normalize-space(@class),' '),' %s ')]", c)
-					break
-				}
-			}
+		} else if tag == "article" || tag == "main" || tag == "section" || nodeAttr(n, "itemprop") != "" {
+			xp = "//" + tag
 		}
 		if xp == "" {
-			xp = "//" + strings.ToLower(n.Data)
+			continue
 		}
 		list = append(list, cand{xp: xp, chars: utf8.RuneCountInString(strings.TrimSpace(nodeText(n)))})
 	}
@@ -1678,7 +1661,7 @@ func designContentKey(pageURL, snippet string, candidates []string) (contentDesi
 	prompt := "OUTPUT ONLY JSON. NO EXPLANATION.\n" +
 		"Design XPath include/exclude for the MAIN CONTENT of this webpage as Markdown. " +
 		"Reply exactly: {\"include\":\"//XPath\",\"exclude\":\"//XPath\"}. " +
-		"include MUST be non-empty and start with // (e.g. //article). exclude may be \"\". " +
+		"include MUST be non-empty, start with //, and be chosen from CANDIDATE CONTAINERS when possible (do not invent //article if it is not listed). exclude may be \"\". " +
 		"Exclude navigation, related stories, comments, ads and sidebars.\n" +
 		"CANDIDATE CONTAINERS (pick include from these when possible):\n" + strings.Join(candidates, "\n") + "\n" +
 		"HTML:\n" + snippet + "\nAnswer:"
@@ -1699,8 +1682,12 @@ func designContentKey(pageURL, snippet string, candidates []string) (contentDesi
 	if err != nil {
 		return contentDesign{}, fmt.Errorf("content design failed: %w", err)
 	}
-	inc, exc, ok := extractContentDesign(content)
-	if !ok || strings.TrimSpace(inc) == "" || !strings.HasPrefix(strings.TrimSpace(inc), "//") {
+	incRaw, excRaw, ok := extractContentDesign(content)
+	if !ok {
+		return contentDesign{}, fmt.Errorf("model returned no include/exclude JSON (finish=%s): %s", finish, truncate(content, 200))
+	}
+	inc, exc := strings.TrimSpace(incRaw), strings.TrimSpace(excRaw)
+	if inc == "" || !strings.HasPrefix(inc, "//") {
 		return contentDesign{}, fmt.Errorf("model returned an unusable include XPath (finish=%s): %s", finish, truncate(content, 200))
 	}
 	logf("content design: model=%s in %s, include=%s exclude=%s", model, time.Since(start).Round(time.Millisecond), inc, exc)
@@ -1739,7 +1726,7 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 	}
 	include := strings.TrimSpace(d.Include)
 	if !strings.HasPrefix(include, "/") {
-		include = cssToXPath(include)
+		include = strings.TrimSpace(cssToXPath(include))
 	}
 	if include == "" || !strings.HasPrefix(include, "//") ||
 		strings.HasPrefix(include, "//body") || strings.HasPrefix(include, "//html") {
@@ -1748,7 +1735,7 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 	exclude := strings.TrimSpace(d.Exclude)
 	if exclude != "" {
 		if !strings.HasPrefix(exclude, "/") {
-			exclude = cssToXPath(exclude)
+			exclude = strings.TrimSpace(cssToXPath(exclude))
 		}
 		if !strings.HasPrefix(exclude, "//") {
 			exclude = ""
@@ -1777,11 +1764,6 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 		}
 	}
 	md := normalizeMarkdown(renderMarkdown(root, skip, base))
-	md, fluff := scrubMarkdown(md)
-	if fluff != "" {
-		md = removeMarkdownSection(md, fluff)
-		logf("removed fluff section %q from markdown", fluff)
-	}
 	if utf8.RuneCountInString(strings.TrimSpace(md)) < 120 {
 		return "", fmt.Errorf("include XPath %q produced almost no readable text; the page cannot be converted cleanly", include)
 	}
@@ -1797,71 +1779,6 @@ var mdSkipTags = map[string]bool{
 }
 
 var reBlankLines = regexp.MustCompile(`\n{3,}`)
-var reURLOnly = regexp.MustCompile(`(?m)^\s*\[?https?://\S+?\]?\s*(?:\(https?://\S+\))?\s*$`)
-var reIconListItem = regexp.MustCompile(`(?m)^\s*-\s*\[!\[.*?\]\(.*?\)\]\(.*?\)\s*$`)
-var reImageLink = regexp.MustCompile(`\[!\[.*?\]\(.*?\)\]\([^)]*\)`)
-var reTrailingDash = regexp.MustCompile(`(?m)\s+-\s*$`)
-var reTagLine = regexp.MustCompile(`(?m)^\s*(\[#[^]]*\]\([^)]*\)\s*)+\s*$`)
-var reFluffHeading = regexp.MustCompile(`(?im)^\s*(?:[-*]\s+)?(?:\*\*)?(#{1,6})\s*(related articles?|related news|what.s news|read more|recommended(?: stories| articles)?|comments?|share this|tags?|most read|popular posts?)\s*:?\s*`)
-var reShareLine = regexp.MustCompile(`(?im)^\s*-?\s*(?:bookmark|facebook|twitter|whatsapp|mail|email|pinterest|linkedin|reddit|copy link)\b.*$`)
-var reHeadingLevel = regexp.MustCompile(`^\s*(?:[-*]\s+)?(?:\*\*)?(#{1,6})\s+(.+?)\s*$`)
-
-// scrubMarkdown drops URL-only lines and reports a fluff section heading
-// (related stories, comments, share buttons) if one is still present.
-func scrubMarkdown(md string) (string, string) {
-	md = reURLOnly.ReplaceAllString(md, "")
-	md = reImageLink.ReplaceAllString(md, "")
-	md = reIconListItem.ReplaceAllString(md, "")
-	md = reTrailingDash.ReplaceAllString(md, "")
-	md = reTagLine.ReplaceAllString(md, "")
-	md = reShareLine.ReplaceAllString(md, "")
-	md = reBlankLines.ReplaceAllString(md, "\n\n")
-	fluff := ""
-	if m := reFluffHeading.FindStringSubmatch(md); len(m) > 2 {
-		fluff = strings.TrimSpace(m[2])
-	}
-	return strings.TrimSpace(md) + "\n", fluff
-}
-
-// removeMarkdownSection deletes a fluff heading and the link/image block that
-// follows it, stopping as soon as prose resumes so the article body is kept.
-func removeMarkdownSection(md, title string) string {
-	lines := strings.Split(md, "\n")
-	start := -1
-	for i, l := range lines {
-		m := reHeadingLevel.FindStringSubmatch(l)
-		if len(m) < 3 {
-			continue
-		}
-		got := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(m[2]), ":"))
-		want := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(title), ":"))
-		norm := func(s string) string {
-			s = strings.ReplaceAll(s, "'", "")
-			s = strings.ReplaceAll(s, "\u2019", "")
-			return strings.TrimSpace(s)
-		}
-		if norm(got) == norm(want) {
-			start = i
-			break
-		}
-	}
-	if start < 0 {
-		return md
-	}
-	end := len(lines)
-	for i := start + 1; i < len(lines); i++ {
-		l := strings.TrimSpace(lines[i])
-		if l == "" || strings.HasPrefix(l, "#") || strings.HasPrefix(l, "- ") ||
-			strings.HasPrefix(l, "[") || strings.HasPrefix(l, "!") {
-			continue
-		}
-		if utf8.RuneCountInString(l) > 80 {
-			end = i
-			break
-		}
-	}
-	return strings.TrimSpace(strings.Join(append(lines[:start], lines[end:]...), "\n")) + "\n"
-}
 
 func isSkippedNode(n *html.Node, skip map[*html.Node]bool) bool {
 	for p := n; p != nil; p = p.Parent {
