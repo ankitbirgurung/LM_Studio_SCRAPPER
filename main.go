@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,13 +27,6 @@ const (
 	lmEndpoint    = "http://127.0.0.1:1234/v1/chat/completions"
 	lmCompletions = "http://127.0.0.1:1234/v1/completions"
 	userAgent     = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
-)
-
-// Time budgets. LM Studio's MCP client times tool calls out at ~30s, so a
-// tool call must stay under that: one design round (measured ~17s) plus a
-// fast page fetch, and never a second design round when we're already late.
-const (
-	designRoundBudget = 15 * time.Second // only start another model round if we're under this
 )
 
 // ---------- JSON-RPC / MCP plumbing ----------
@@ -576,7 +568,7 @@ var articlePatternSchema = map[string]any{
 var contentPatternSchema = map[string]any{
 	"type": "object",
 	"properties": map[string]any{
-		"include": map[string]any{"type": "string", "description": "Relative XPath selecting the single main content container."},
+		"include": map[string]any{"type": "string", "minLength": 1, "pattern": "^//", "description": "Required non-empty relative XPath selecting the single main content container."},
 		"exclude": map[string]any{"type": "string", "description": "Relative XPath for non-content sections inside it, or an empty string."},
 	},
 	"required":             []string{"include", "exclude"},
@@ -735,7 +727,7 @@ func (e *endpointMissingError) Error() string {
 // (measured: 45 tokens vs 1100+). The reply is streamed and the connection
 // cancelled the moment the JSON is complete. Chat completions is the fallback
 // for servers that no longer expose /v1/completions.
-func designKeyWithInkling(pageURL, snippet, previousXPath, failureHint string) (designKey, error) {
+func designKeyWithInkling(pageURL, snippet string) (designKey, error) {
 	model, err := pickLoadedModel()
 	if err != nil {
 		return designKey{}, err
@@ -748,11 +740,9 @@ func designKeyWithInkling(pageURL, snippet, previousXPath, failureHint string) (
 		"Reply exactly: {\"xpaths\":[\"//pattern\"]}\n\n" +
 		"HTML AND EXAMPLES:\n" + snippet + "\n" +
 		"RULES: relative // XPath only; real article links only (not nav/section/header/footer); match the examples; use attributes from one element only. " +
-		"Prefer tag names, ids and short stable attributes; do NOT use long exact @class values.\n"
-	if previousXPath != "" {
-		prompt += fmt.Sprintf("\nPrevious failed: %q. %s\n", previousXPath, failureHint)
-	}
-	prompt += "Answer:"
+		"Prefer tag names, ids and short stable attributes; do NOT use long exact @class values. " +
+		"Use only simple, syntactically valid XPath predicates; close every bracket and parenthesis; avoid boolean text() expressions.\n" +
+		"Answer:"
 
 	complBody, err := json.Marshal(map[string]any{
 		"model": model, "prompt": prompt, "max_tokens": 700, "temperature": 0, "stream": true,
@@ -761,41 +751,14 @@ func designKeyWithInkling(pageURL, snippet, previousXPath, failureHint string) (
 	if err != nil {
 		return designKey{}, fmt.Errorf("build design request: %w", err)
 	}
-	chatBody, err := json.Marshal(map[string]any{
-		"model": model, "max_tokens": 2000, "temperature": 0, "stream": true,
-		"response_format": jsonSchemaFormat("article_patterns", articlePatternSchema),
-		"messages":        []map[string]string{{"role": "user", "content": prompt}},
-	})
-	if err != nil {
-		return designKey{}, fmt.Errorf("build design request: %w", err)
-	}
-
-	endpoint, body, useCompletions := lmCompletions, complBody, true
-	const maxAttempts = 2
 	client := &http.Client{Timeout: 45 * time.Second}
-	var lastErr error
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if attempt > 0 {
-			time.Sleep(300 * time.Millisecond)
-		}
-		start := time.Now()
-		xps, content, finish, err := streamDesign(client, endpoint, body)
-		var em *endpointMissingError
-		if errors.As(err, &em) && useCompletions {
-			logf("completions endpoint unavailable (%s) - falling back to chat completions", em)
-			useCompletions, endpoint, body = false, lmEndpoint, chatBody
-			attempt-- // retry on the same attempt slot
-			continue
-		}
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		logf("design round: model=%s via %s in %s, answer=%d chars, finish=%s",
-			model, filepath.Base(endpoint), time.Since(start).Round(time.Millisecond), len(content), finish)
-		return designKey{XPaths: xps, XPath: xps[0], RawFrom: content}, nil
+	start := time.Now()
+	xps, content, finish, err := streamDesign(client, lmCompletions, complBody)
+	if err != nil {
+		return designKey{}, fmt.Errorf("content design failed: %w", err)
 	}
-	return designKey{}, fmt.Errorf("design key failed after %d attempts: %w", maxAttempts, lastErr)
+	logf("design: model=%s in %s, answer=%d chars, finish=%s", model, time.Since(start).Round(time.Millisecond), len(content), finish)
+	return designKey{XPaths: xps, XPath: xps[0], RawFrom: content}, nil
 }
 
 // streamDesign POSTs to an LM Studio endpoint with stream:true and reads SSE
@@ -905,7 +868,7 @@ func streamUntil(client *http.Client, endpoint string, body []byte, ready func(s
 		logf("stream: final ready check passed after %d chars", len(content))
 		return content, finish, nil
 	}
-	logf("stream answer not recognized (%d chars, finish=%s)", len(content), finish)
+	logf("stream answer not recognized (%d chars, finish=%s): %q", len(content), finish, content)
 	return "", "", fmt.Errorf("stream ended without a usable answer (finish=%q, %d content chars)", finish, len(content))
 }
 
@@ -1161,9 +1124,9 @@ func scrapeSite(rawURL string, contains string, max int, args map[string]any) (s
 	candidate := headlineCandidateCount(doc)
 	examples := articleExamples(doc, 2)
 	exampleMarkup := strings.Join(examples, "\n---\n")
-	snippet := articleSnippet(page, 1200)
-	if exampleMarkup != "" {
-		snippet += "\n\nEXAMPLES:\n" + exampleMarkup
+	snippet := exampleMarkup
+	if snippet == "" {
+		snippet = articleSnippet(page, 1200)
 	}
 	logf("headline candidates on page: %d, examples=%d", candidate, len(examples))
 
@@ -1232,89 +1195,56 @@ func scrapeSite(rawURL string, contains string, max int, args map[string]any) (s
 		return dst
 	}
 
-	const minArticles = 5
 	var xp string
 	var nodes []*html.Node
 	var hits []hit
 	var qerr error
 
-	// Design rounds: the model's key varies between runs, so a key that
-	// matches nothing OR suspiciously few articles triggers one more round
-	// with feedback — but never past the time budget (the host times
-	// tool calls out at ~30s, and one round alone takes ~17s).
-	// No design key is kept after this call: every scrape starts fresh.
-	prevXp, prevHint := "", ""
-	for round := 0; round < 3; round++ {
-		if round > 0 && time.Since(t0) > designRoundBudget {
-			logf("skipping design round %d: %s elapsed already", round+1, time.Since(t0).Round(time.Millisecond))
-			break
-		}
-		key, derr := designKeyWithInkling(finalURL, snippet, prevXp, prevHint)
-		if derr != nil {
-			if round == 0 {
-				return "", derr
-			}
-			break // keep the previous round's results
-		}
-		patterns := key.XPaths
-		if len(patterns) == 0 {
-			if round == 0 {
-				return "", fmt.Errorf("model returned no extraction patterns")
-			}
-			break
-		}
-		var valid []string
-		var roundHits []hit
-		var firstErr error
-		var lastNodes []*html.Node
-		for _, raw := range patterns {
-			x := strings.TrimSpace(raw)
-			if !strings.HasPrefix(x, "/") {
-				x = cssToXPath(x)
-			}
-			if x == "" || strings.HasPrefix(x, "/html") ||
-				(strings.HasPrefix(x, "/") && !strings.HasPrefix(x, "//")) {
-				continue
-			}
-			ns, perr := htmlquery.QueryAll(doc, x)
-			if perr != nil {
-				if firstErr == nil {
-					firstErr = perr
-				}
-				continue
-			}
-			if len(ns) == 0 {
-				continue
-			}
-			lastNodes = ns
-			valid = append(valid, x)
-			roundHits = mergeHits(roundHits, extractHits(ns))
-		}
-		if len(valid) == 0 {
-			if round == 0 {
-				if firstErr != nil {
-					return "", fmt.Errorf("all model patterns were invalid XPath: %w", firstErr)
-				}
-				return "", fmt.Errorf("all model patterns matched zero elements")
-			}
-			break
-		}
-		xp = strings.Join(valid, " | ")
-		nodes, hits, qerr = lastNodes, roundHits, firstErr
-		logf("design round %d: %d valid patterns, union=%d articles", round+1, len(valid), len(hits))
-		if len(hits) >= minArticles && !lowCoverage(len(hits), candidate) {
-			break
-		}
-		if round < 2 {
-			ex := ""
-			if len(examples) > 0 {
-				ex = " Example missed-layout markup: " + cutString(examples[0], 300)
-			}
-			prevHint = fmt.Sprintf("The previous pattern set %s matched %d of about %d real article links. Add more patterns for layouts it missed; patterns are UNIONED, so keep the ones that worked and add new ones.%s",
-				xp, len(hits), candidate, ex)
-			prevXp = xp
-		}
+	// One structured design answer. If it cannot describe the page, fail clearly
+	// instead of retrying or trying other tools.
+	key, derr := designKeyWithInkling(finalURL, snippet)
+	if derr != nil {
+		return "", derr
 	}
+	patterns := key.XPaths
+	if len(patterns) == 0 {
+		return "", fmt.Errorf("model returned no extraction patterns")
+	}
+	var valid []string
+	var firstErr error
+	var lastNodes []*html.Node
+	for _, raw := range patterns {
+		x := strings.TrimSpace(raw)
+		if !strings.HasPrefix(x, "/") {
+			x = cssToXPath(x)
+		}
+		if x == "" || strings.HasPrefix(x, "/html") ||
+			(strings.HasPrefix(x, "/") && !strings.HasPrefix(x, "//")) {
+			continue
+		}
+		ns, perr := htmlquery.QueryAll(doc, x)
+		if perr != nil {
+			if firstErr == nil {
+				firstErr = perr
+			}
+			continue
+		}
+		if len(ns) == 0 {
+			continue
+		}
+		lastNodes = ns
+		valid = append(valid, x)
+		hits = mergeHits(hits, extractHits(ns))
+	}
+	if len(valid) == 0 {
+		if firstErr != nil {
+			return "", fmt.Errorf("all model patterns were invalid XPath: %w", firstErr)
+		}
+		return "", fmt.Errorf("all model patterns matched zero elements")
+	}
+	xp = strings.Join(valid, " | ")
+	nodes, qerr = lastNodes, firstErr
+	logf("design: %d valid patterns, union=%d articles", len(valid), len(hits))
 
 	if len(nodes) == 0 {
 		if qerr != nil {
@@ -1700,74 +1630,81 @@ func contentSnippet(page string, max int) string {
 	return cutString(s, max)
 }
 
-func designContentKey(pageURL, snippet, prevInclude, prevExclude, hint string) (contentDesign, error) {
+// contentCandidates derives a small list of likely main-content containers from
+// semantic HTML. These are evidence for the model, not hardcoded site rules.
+func contentCandidates(doc *html.Node, limit int) []string {
+	nodes, _ := htmlquery.QueryAll(doc, "//article|//main|//div[@itemprop='articleBody']|//div[contains(@class,'article')]")
+	type cand struct {
+		xp    string
+		chars int
+	}
+	var list []cand
+	for _, n := range nodes {
+		xp := ""
+		if id := strings.TrimSpace(nodeAttr(n, "id")); id != "" {
+			xp = fmt.Sprintf("//*[@id='%s']", id)
+		} else {
+			classes := strings.Fields(nodeAttr(n, "class"))
+			for _, c := range classes {
+				lc := strings.ToLower(c)
+				if strings.Contains(lc, "article") || strings.Contains(lc, "content") || strings.Contains(lc, "story") {
+					xp = fmt.Sprintf("//*[contains(concat(' ',normalize-space(@class),' '),' %s ')]", c)
+					break
+				}
+			}
+		}
+		if xp == "" {
+			xp = "//" + strings.ToLower(n.Data)
+		}
+		list = append(list, cand{xp: xp, chars: utf8.RuneCountInString(strings.TrimSpace(nodeText(n)))})
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].chars > list[j].chars })
+	var out []string
+	for i, c := range list {
+		if i >= limit {
+			break
+		}
+		out = append(out, fmt.Sprintf("%s (%d text chars)", c.xp, c.chars))
+	}
+	return out
+}
+
+func designContentKey(pageURL, snippet string, candidates []string) (contentDesign, error) {
 	model, err := pickLoadedModel()
 	if err != nil {
 		return contentDesign{}, err
 	}
 
-	prompt := "Task: design XPaths that extract the MAIN CONTENT of this webpage as clean Markdown: " + pageURL + "\n" +
-		"Below is raw HTML from the page. Identify the SINGLE element that holds the page's own real content (the article/post/page body: headline, date, body text, images, lists, quotes). " +
-		"Reply with ONLY one line of JSON: {\"include\":\"//XPath\",\"exclude\":\"//XPath\"}. " +
-		"include must select ONE container with the whole real content; prefer //article, //main, or the specific div that holds the story. " +
-		"Do NOT select //body or //html, and do not include site navigation. " +
-		"exclude must select elements inside the page that are NOT part of the real content (navigation, menus, related stories, comments, ads, share buttons, footers, sidebars). Use \"\" if none. " +
-		"Both XPaths must start with // and use only tags/attributes visibly present in the HTML; do not invent class names or ids.\n" +
-		"\nHTML:\n" + snippet + "\n"
-	if prevInclude != "" {
-		prompt += fmt.Sprintf("\n%s The previous attempt used include %q and exclude %q and failed. Choose a different, tighter container.\n", hint, prevInclude, prevExclude)
-	}
-	prompt += "\nAnswer:"
+	prompt := "OUTPUT ONLY JSON. NO EXPLANATION.\n" +
+		"Design XPath include/exclude for the MAIN CONTENT of this webpage as Markdown. " +
+		"Reply exactly: {\"include\":\"//XPath\",\"exclude\":\"//XPath\"}. " +
+		"include MUST be non-empty and start with // (e.g. //article). exclude may be \"\". " +
+		"Exclude navigation, related stories, comments, ads and sidebars.\n" +
+		"CANDIDATE CONTAINERS (pick include from these when possible):\n" + strings.Join(candidates, "\n") + "\n" +
+		"HTML:\n" + snippet + "\nAnswer:"
 
-	complBody, err := json.Marshal(map[string]any{
+	body, err := json.Marshal(map[string]any{
 		"model": model, "prompt": prompt, "max_tokens": 700, "temperature": 0, "stream": true,
 		"response_format": jsonSchemaFormat("content_patterns", contentPatternSchema),
 	})
 	if err != nil {
 		return contentDesign{}, fmt.Errorf("build design request: %w", err)
 	}
-	chatBody, err := json.Marshal(map[string]any{
-		"model": model, "max_tokens": 2000, "temperature": 0, "stream": true,
-		"response_format": jsonSchemaFormat("content_patterns", contentPatternSchema),
-		"messages":        []map[string]string{{"role": "user", "content": prompt}},
+	client := &http.Client{Timeout: 45 * time.Second}
+	start := time.Now()
+	content, finish, err := streamUntil(client, lmCompletions, body, func(s string) bool {
+		_, _, ok := extractContentDesign(s)
+		return ok
 	})
 	if err != nil {
-		return contentDesign{}, fmt.Errorf("build design request: %w", err)
+		return contentDesign{}, fmt.Errorf("content design failed: %w", err)
 	}
-
-	endpoint, body, useCompletions := lmCompletions, complBody, true
-	const maxAttempts = 2
-	client := &http.Client{Timeout: 45 * time.Second}
-	var lastErr error
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if attempt > 0 {
-			time.Sleep(300 * time.Millisecond)
-		}
-		start := time.Now()
-		content, finish, serr := streamUntil(client, endpoint, body, func(s string) bool {
-			_, _, ok := extractContentDesign(s)
-			return ok
-		})
-		var em *endpointMissingError
-		if errors.As(serr, &em) && useCompletions {
-			logf("completions endpoint unavailable (%s) - falling back to chat completions", em)
-			useCompletions, endpoint, body = false, lmEndpoint, chatBody
-			attempt--
-			continue
-		}
-		if serr != nil {
-			lastErr = serr
-			continue
-		}
-		inc, exc, ok := extractContentDesign(content)
-		if !ok {
-			lastErr = fmt.Errorf("model did not return a usable include/exclude (finish=%s)", finish)
-			continue
-		}
-		logf("content design: model=%s in %s, include=%s exclude=%s", model, time.Since(start).Round(time.Millisecond), inc, exc)
-		return contentDesign{Include: inc, Exclude: exc}, nil
+	inc, exc, ok := extractContentDesign(content)
+	if !ok || strings.TrimSpace(inc) == "" || !strings.HasPrefix(strings.TrimSpace(inc), "//") {
+		return contentDesign{}, fmt.Errorf("model returned an unusable include XPath (finish=%s): %s", finish, truncate(content, 200))
 	}
-	return contentDesign{}, fmt.Errorf("content design failed after %d attempts: %w", maxAttempts, lastErr)
+	logf("content design: model=%s in %s, include=%s exclude=%s", model, time.Since(start).Round(time.Millisecond), inc, exc)
+	return contentDesign{Include: inc, Exclude: exc}, nil
 }
 
 // pageToMarkdown fetches a page, asks the loaded model for a content container
@@ -1794,82 +1731,62 @@ func pageToMarkdown(rawURL string, args map[string]any) (string, error) {
 	}
 	snippet := contentSnippet(page, 3500)
 
-	prevInclude, prevExclude, hint := "", "", ""
-	lockedInclude := "" // set when fluff is found: keep the good container, redesign only the exclude
-	for round := 0; round < 2; round++ {
-		d, derr := designContentKey(finalURL, snippet, prevInclude, prevExclude, hint)
-		if derr != nil {
-			if round == 0 {
-				return "", derr
-			}
-			break
-		}
-		include := strings.TrimSpace(d.Include)
-		if !strings.HasPrefix(include, "/") {
-			include = cssToXPath(include)
-		}
-		if lockedInclude != "" {
-			include = lockedInclude
-		}
-		if include == "" || !strings.HasPrefix(include, "//") ||
-			strings.HasPrefix(include, "//body") || strings.HasPrefix(include, "//html") {
-			hint = "The previous include was not a specific content container (must start with // and not be //body or //html)."
-			prevInclude, prevExclude = include, d.Exclude
-			continue
-		}
-		exclude := strings.TrimSpace(d.Exclude)
-		if exclude != "" {
-			if !strings.HasPrefix(exclude, "/") {
-				exclude = cssToXPath(exclude)
-			}
-			if !strings.HasPrefix(exclude, "//") {
-				exclude = ""
-			}
-		}
-		nodes, qerr := htmlquery.QueryAll(doc, include)
-		if qerr != nil || len(nodes) == 0 {
-			hint = fmt.Sprintf("The previous include matched no elements (xpath error: %v).", qerr)
-			prevInclude, prevExclude = include, exclude
-			continue
-		}
-		root := nodes[0]
-		bestLen := -1
-		for _, n := range nodes {
-			if l := len(strings.TrimSpace(htmlquery.InnerText(n))); l > bestLen {
-				bestLen, root = l, n
-			}
-		}
-		skip := map[*html.Node]bool{}
-		if exclude != "" {
-			if xs, xerr := htmlquery.QueryAll(doc, exclude); xerr == nil {
-				for _, x := range xs {
-					skip[x] = true
-				}
-			}
-		}
-		md := normalizeMarkdown(renderMarkdown(root, skip, base))
-		md, fluff := scrubMarkdown(md)
-		if fluff != "" {
-			if round == 0 {
-				// Keep the original (richer) container and ask for a better exclude.
-				lockedInclude = include
-				hint = fmt.Sprintf("The rendered Markdown still contains a fluff section titled %q. Keep include %q and choose an exclude XPath that removes that whole section.", fluff, include)
-				prevInclude, prevExclude = include, exclude
-				continue
-			}
-			// final guarantee: drop only the link block, keep the article prose
-			md = removeMarkdownSection(md, fluff)
-			logf("removed fluff section %q from markdown", fluff)
-		}
-		if utf8.RuneCountInString(strings.TrimSpace(md)) < 120 {
-			hint = "The previous include produced almost no readable text; choose the actual article body container."
-			prevInclude, prevExclude = include, exclude
-			continue
-		}
-		logf("page_to_markdown: %d chars from %s (include=%s exclude=%s)", utf8.RuneCountInString(md), finalURL, include, exclude)
-		return md, nil
+	// One structured design answer. If it is unusable, report failure rather
+	// than asking the model again or trying other tools.
+	d, derr := designContentKey(finalURL, snippet, contentCandidates(doc, 5))
+	if derr != nil {
+		return "", derr
 	}
-	return "", fmt.Errorf("could not design a clean content extractor for %s", finalURL)
+	include := strings.TrimSpace(d.Include)
+	if !strings.HasPrefix(include, "/") {
+		include = cssToXPath(include)
+	}
+	if include == "" || !strings.HasPrefix(include, "//") ||
+		strings.HasPrefix(include, "//body") || strings.HasPrefix(include, "//html") {
+		return "", fmt.Errorf("model returned an unusable include XPath: %q", d.Include)
+	}
+	exclude := strings.TrimSpace(d.Exclude)
+	if exclude != "" {
+		if !strings.HasPrefix(exclude, "/") {
+			exclude = cssToXPath(exclude)
+		}
+		if !strings.HasPrefix(exclude, "//") {
+			exclude = ""
+		}
+	}
+	nodes, qerr := htmlquery.QueryAll(doc, include)
+	if qerr != nil {
+		return "", fmt.Errorf("include XPath %q is invalid: %w", include, qerr)
+	}
+	if len(nodes) == 0 {
+		return "", fmt.Errorf("include XPath %q matched no elements; the page layout is not supported", include)
+	}
+	root := nodes[0]
+	bestLen := -1
+	for _, n := range nodes {
+		if l := len(strings.TrimSpace(htmlquery.InnerText(n))); l > bestLen {
+			bestLen, root = l, n
+		}
+	}
+	skip := map[*html.Node]bool{}
+	if exclude != "" {
+		if xs, xerr := htmlquery.QueryAll(doc, exclude); xerr == nil {
+			for _, x := range xs {
+				skip[x] = true
+			}
+		}
+	}
+	md := normalizeMarkdown(renderMarkdown(root, skip, base))
+	md, fluff := scrubMarkdown(md)
+	if fluff != "" {
+		md = removeMarkdownSection(md, fluff)
+		logf("removed fluff section %q from markdown", fluff)
+	}
+	if utf8.RuneCountInString(strings.TrimSpace(md)) < 120 {
+		return "", fmt.Errorf("include XPath %q produced almost no readable text; the page cannot be converted cleanly", include)
+	}
+	logf("page_to_markdown: %d chars from %s (include=%s exclude=%s)", utf8.RuneCountInString(md), finalURL, include, exclude)
+	return md, nil
 }
 
 var mdSkipTags = map[string]bool{
@@ -1885,8 +1802,9 @@ var reIconListItem = regexp.MustCompile(`(?m)^\s*-\s*\[!\[.*?\]\(.*?\)\]\(.*?\)\
 var reImageLink = regexp.MustCompile(`\[!\[.*?\]\(.*?\)\]\([^)]*\)`)
 var reTrailingDash = regexp.MustCompile(`(?m)\s+-\s*$`)
 var reTagLine = regexp.MustCompile(`(?m)^\s*(\[#[^]]*\]\([^)]*\)\s*)+\s*$`)
-var reFluffHeading = regexp.MustCompile(`(?im)^\s*(#{1,6})\s*(related articles?|related news|read more|recommended(?: stories| articles)?|comments?|share this|tags?|most read|popular posts?)\s*$`)
-var reHeadingLevel = regexp.MustCompile(`^\s*(#{1,6})\s+(.+?)\s*$`)
+var reFluffHeading = regexp.MustCompile(`(?im)^\s*(?:[-*]\s+)?(?:\*\*)?(#{1,6})\s*(related articles?|related news|what.s news|read more|recommended(?: stories| articles)?|comments?|share this|tags?|most read|popular posts?)\s*:?\s*`)
+var reShareLine = regexp.MustCompile(`(?im)^\s*-?\s*(?:bookmark|facebook|twitter|whatsapp|mail|email|pinterest|linkedin|reddit|copy link)\b.*$`)
+var reHeadingLevel = regexp.MustCompile(`^\s*(?:[-*]\s+)?(?:\*\*)?(#{1,6})\s+(.+?)\s*$`)
 
 // scrubMarkdown drops URL-only lines and reports a fluff section heading
 // (related stories, comments, share buttons) if one is still present.
@@ -1896,6 +1814,7 @@ func scrubMarkdown(md string) (string, string) {
 	md = reIconListItem.ReplaceAllString(md, "")
 	md = reTrailingDash.ReplaceAllString(md, "")
 	md = reTagLine.ReplaceAllString(md, "")
+	md = reShareLine.ReplaceAllString(md, "")
 	md = reBlankLines.ReplaceAllString(md, "\n\n")
 	fluff := ""
 	if m := reFluffHeading.FindStringSubmatch(md); len(m) > 2 {
@@ -1910,7 +1829,18 @@ func removeMarkdownSection(md, title string) string {
 	lines := strings.Split(md, "\n")
 	start := -1
 	for i, l := range lines {
-		if m := reHeadingLevel.FindStringSubmatch(l); len(m) > 2 && strings.EqualFold(strings.TrimSpace(m[2]), title) {
+		m := reHeadingLevel.FindStringSubmatch(l)
+		if len(m) < 3 {
+			continue
+		}
+		got := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(m[2]), ":"))
+		want := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(title), ":"))
+		norm := func(s string) string {
+			s = strings.ReplaceAll(s, "'", "")
+			s = strings.ReplaceAll(s, "\u2019", "")
+			return strings.TrimSpace(s)
+		}
+		if norm(got) == norm(want) {
 			start = i
 			break
 		}
@@ -2054,9 +1984,13 @@ func renderNode(n *html.Node, skip map[*html.Node]bool, base string, depth int) 
 	case "ul", "ol":
 		return renderMarkdownList(n, tag == "ol", skip, base, depth+1)
 	case "a":
-		href := absolute(base, htmlAttr(n, "href"))
+		rawHref := strings.TrimSpace(htmlAttr(n, "href"))
+		if strings.HasPrefix(strings.ToLower(rawHref), "javascript:") {
+			return collapseText(children)
+		}
+		href := absolute(base, rawHref)
 		text := collapseText(children)
-		if href == "" || strings.HasPrefix(strings.ToLower(href), "javascript:") {
+		if href == "" {
 			return text
 		}
 		if text == "" {
